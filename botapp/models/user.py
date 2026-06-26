@@ -1,0 +1,57 @@
+"""
+Модель пользователя (User).
+Роли: admin, supervisor, seller.
+"""
+from datetime import datetime
+from typing import TYPE_CHECKING, List, Optional
+
+from sqlalchemy import DateTime, Enum, Integer, String, func
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from botapp.database import Base
+from botapp.config import config
+
+if TYPE_CHECKING:
+    from botapp.models.point import Point
+    from botapp.models.supervisor_assignment import SupervisorAssignment
+    from botapp.models.shift import SalesShift
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    vk_id: Mapped[int] = mapped_column(Integer, unique=True, nullable=False, index=True)
+    username: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    role: Mapped[str] = mapped_column(
+        Enum(
+            config.ROLE_ADMIN,
+            config.ROLE_SUPERVISOR,
+            config.ROLE_SELLER,
+            name="user_role",
+        ),
+        nullable=False,
+        default=config.ROLE_SELLER,
+    )
+    city_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, comment="Город, к которому привязан пользователь"
+    )
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    # Отношения
+    supervisor_assignments: Mapped[List["SupervisorAssignment"]] = relationship(
+        back_populates="supervisor", foreign_keys="SupervisorAssignment.supervisor_id"
+    )
+    assigned_points: Mapped[List["Point"]] = relationship(
+        back_populates="assigned_user", foreign_keys="Point.assigned_user_id"
+    )
+    shifts: Mapped[List["SalesShift"]] = relationship(back_populates="user")
+
+    def __repr__(self) -> str:
+        return f"<User id={self.id} vk_id={self.vk_id} role={self.role}>"
