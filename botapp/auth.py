@@ -3,14 +3,15 @@
 Определяет роль пользователя по его VK ID и проверяет права доступа.
 """
 import logging
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from botapp.config import config
-from botapp.database import async_session_factory
-from botapp.models.user import User
+from .config import config
+from .database import async_session_factory
+from .models.user import User
+from .models.user_assignment import UserAssignment
 
 logger = logging.getLogger(__name__)
 
@@ -130,3 +131,30 @@ async def check_user_role(vk_id: int) -> Optional[str]:
     """Возвращает роль пользователя или None, если пользователь не найден."""
     user = await get_user_by_vk_id(vk_id)
     return user.role if user else None
+
+
+async def get_user_points(user_id: int) -> List[int]:
+    """Возвращает список point_id, назначенных пользователю."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(UserAssignment.point_id).where(UserAssignment.user_id == user_id)
+        )
+        return [row[0] for row in result.all()]
+
+
+async def assign_user_to_point(user_id: int, point_id: int) -> Tuple[bool, str]:
+    """Назначает пользователя на точку (создаёт запись в user_assignments)."""
+    async with async_session_factory() as session:
+        # Проверка дубликата
+        result = await session.execute(
+            select(UserAssignment).where(
+                UserAssignment.user_id == user_id,
+                UserAssignment.point_id == point_id,
+            )
+        )
+        if result.scalar_one_or_none():
+            return False, "❌ Пользователь уже назначен на эту точку."
+        assignment = UserAssignment(user_id=user_id, point_id=point_id)
+        session.add(assignment)
+        await session.commit()
+        return True, f"✅ Пользователь (ID: {user_id}) назначен на точку (ID: {point_id})."

@@ -6,7 +6,8 @@
 import os
 from dataclasses import dataclass, field
 from typing import List
-
+from dotenv import load_dotenv
+load_dotenv()
 
 @dataclass
 class Config:
@@ -28,13 +29,13 @@ class Config:
     DATABASE_URL: str = field(
         default_factory=lambda: os.getenv(
             "DATABASE_URL",
-            "postgresql+asyncpg://postgres:postgres@localhost:5432/vkbotsmena"
+            "postgresql+asyncpg://postgres:postgres@localhost:5432/vkbotsmeta"
         )
     )
     DATABASE_URL_SYNC: str = field(
         default_factory=lambda: os.getenv(
             "DATABASE_URL_SYNC",
-            "postgresql://postgres:postgres@localhost:5432/vkbotsmena"
+            "postgresql://postgres:postgres@localhost:5432/vkbotsmeta"
         )
     )
 
@@ -52,7 +53,7 @@ class Config:
 
     # LongPoll
     LONGPOLL_WAIT: int = 25
-    LONGPOLL_MODE: int = 234
+    LONGPOLL_MODE: int = 10
 
     # Команды
     COMMAND_PREFIX: str = "/"

@@ -3,6 +3,7 @@
 Реализует Row-Level Security (RLS) на уровне БД.
 """
 import logging
+import re
 from typing import AsyncGenerator, Optional
 
 from sqlalchemy.ext.asyncio import (
@@ -13,7 +14,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy import text
 from sqlalchemy.orm import DeclarativeBase
 
-from botapp.config import config
+from .config import config
 
 logger = logging.getLogger(__name__)
 
@@ -67,55 +68,94 @@ async def dispose_db():
 
 # --- Row-Level Security (RLS) ---
 
-RLS_POLICIES = """
--- Политика для Супервайзера: видит только свои точки
-CREATE POLICY IF NOT EXISTS supervisor_points_policy ON points
-    FOR SELECT TO public
-    USING (
-        current_setting('app.current_role') = 'supervisor'
-        AND id IN (
-            SELECT point_id FROM supervisor_assignments
-            WHERE supervisor_id = current_setting('app.current_user_id')::int
-        )
-    );
-
--- Политика для Супервайзера: видит смены своих точек
-CREATE POLICY IF NOT EXISTS supervisor_shifts_policy ON sales_shifts
-    FOR ALL TO public
-    USING (
-        current_setting('app.current_role') = 'supervisor'
-        AND point_id IN (
-            SELECT point_id FROM supervisor_assignments
-            WHERE supervisor_id = current_setting('app.current_user_id')::int
-        )
-    );
-
--- Политика для Продавца: видит только свою точку
-CREATE POLICY IF NOT EXISTS seller_points_policy ON points
-    FOR SELECT TO public
-    USING (
-        current_setting('app.current_role') = 'seller'
-        AND assigned_user_id = current_setting('app.current_user_id')::int
-    );
-
--- Политика для Продавца: видит только свои смены
-CREATE POLICY IF NOT EXISTS seller_shifts_policy ON sales_shifts
-    FOR ALL TO public
-    USING (
-        current_setting('app.current_role') = 'seller'
-        AND user_id = current_setting('app.current_user_id')::int
-    );
-"""
-
-
+RLS_POLICIES = [
+    """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies 
+        WHERE schemaname = 'public' 
+        AND tablename = 'points' 
+        AND policyname = 'supervisor_points_policy'
+    ) THEN
+        CREATE POLICY supervisor_points_policy ON points
+            FOR SELECT TO public
+            USING (
+                current_setting('app.current_role') = 'supervisor'
+                AND id IN (
+                    SELECT point_id FROM supervisor_assignments
+                    WHERE supervisor_id = current_setting('app.current_user_id')::int
+                )
+            );
+    END IF;
+END $$;
+    """,
+    """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies 
+        WHERE schemaname = 'public' 
+        AND tablename = 'sales_shifts' 
+        AND policyname = 'supervisor_shifts_policy'
+    ) THEN
+        CREATE POLICY supervisor_shifts_policy ON sales_shifts
+            FOR ALL TO public
+            USING (
+                current_setting('app.current_role') = 'supervisor'
+                AND point_id IN (
+                    SELECT point_id FROM supervisor_assignments
+                    WHERE supervisor_id = current_setting('app.current_user_id')::int
+                )
+            );
+    END IF;
+END $$;
+    """,
+    """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies 
+        WHERE schemaname = 'public' 
+        AND tablename = 'points' 
+        AND policyname = 'seller_points_policy'
+    ) THEN
+        CREATE POLICY seller_points_policy ON points
+            FOR SELECT TO public
+            USING (
+                current_setting('app.current_role') = 'seller'
+                AND assigned_user_id = current_setting('app.current_user_id')::int
+            );
+    END IF;
+END $$;
+    """,
+    """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies 
+        WHERE schemaname = 'public' 
+        AND tablename = 'sales_shifts' 
+        AND policyname = 'seller_shifts_policy'
+    ) THEN
+        CREATE POLICY seller_shifts_policy ON sales_shifts
+            FOR ALL TO public
+            USING (
+                current_setting('app.current_role') = 'seller'
+                AND user_id = current_setting('app.current_user_id')::int
+            );
+    END IF;
+END $$;
+    """
+]
 async def setup_rls():
-    """Настраивает RLS политики в PostgreSQL."""
     async with engine.begin() as conn:
         # Включаем RLS на таблицах
-        for table in ["points", "sales_shifts", "supervisor_assignments"]:
-            await conn.execute(
-                text(f"ALTER TABLE IF EXISTS {table} ENABLE ROW LEVEL SECURITY;")
-            )
-        # Применяем политики
-        await conn.execute(text(RLS_POLICIES))
-    logger.info("RLS policies applied")
+        #await conn.execute(text("ALTER TABLE points ENABLE ROW LEVEL SECURITY;"))
+        #await conn.execute(text("ALTER TABLE sales_shifts ENABLE ROW LEVEL SECURITY;"))
+        
+        # Выполняем каждый блок политик
+        for policy_sql in RLS_POLICIES:
+            if policy_sql.strip():
+                await conn.execute(text(policy_sql))
+        logger.info("RLS policies applied successfully")

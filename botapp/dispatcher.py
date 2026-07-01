@@ -8,11 +8,10 @@ Dispatcher маршрутизирует события к соответству
 """
 import asyncio
 import logging
-from typing import Callable, Awaitable, Dict, Any, Optional, Union
+from typing import Callable, Awaitable, Dict, Any, Optional, Union, Tuple
 
-from botapp.config import config
-from botapp.utils import extract_command, is_idempotent_key
-from botapp.auth import RBAC, get_user_by_vk_id
+from .config import config
+from .utils import extract_command, is_idempotent_key
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +20,7 @@ class Event:
     """
     Событие — атомарная единица обработки.
     Содержит данные о сообщении и его контекст.
+    Поддерживает как text-команды, так и callback-события от inline-кнопок.
     """
 
     def __init__(
@@ -30,12 +30,18 @@ class Event:
         peer_id: int,
         text: str,
         payload: Optional[Dict[str, Any]] = None,
+        is_callback: bool = False,
+        callback_event_id: Optional[str] = None,
+        raw_event: Optional[Dict[str, Any]] = None,
     ):
         self.event_id = event_id
         self.user_id = user_id
         self.peer_id = peer_id
         self.text = text
         self.payload = payload or {}
+        self.is_callback = is_callback
+        self.callback_event_id = callback_event_id
+        self.raw_event = raw_event or {}
 
 
 class Dispatcher:
@@ -51,7 +57,7 @@ class Dispatcher:
         # Регистрация обработчиков: {команда: handler}
         self._command_handlers: Dict[str, Callable[..., Awaitable[Optional[str]]]] = {}
         # Обработчик текста по умолчанию (не команды)
-        self._default_handler: Optional[Callable[..., Awaitable[Optional[str]]]] = None
+        self._default_handler: Optional[Callable[..., Awaitable[Union[str, Tuple[str, Optional[dict]], None]]]] = None
         # RBAC: словарь {команда: required_permission}
         self._role_restricted_commands: Dict[str, str] = {}
         # Множество обработанных событий (идемпотентность)
@@ -72,13 +78,13 @@ class Dispatcher:
 
     def register_default_handler(
         self,
-        handler: Callable[..., Awaitable[Optional[str]]],
+        handler: Callable[..., Awaitable[Union[str, Tuple[str, Optional[dict]], None]]],
     ):
         """Регистрирует обработчик для текстовых сообщений без команды."""
         self._default_handler = handler
         logger.info("Registered default text handler")
 
-    async def dispatch(self, event: Event) -> Optional[str]:
+    async def dispatch(self, event: Event) -> Union[str, Tuple[str, Optional[dict]], None]:
         """
         Маршрутизирует событие к обработчику с проверкой RBAC.
         """
@@ -109,6 +115,8 @@ class Dispatcher:
                 if handler:
                     # RBAC: проверяем, есть ли у команды ограничение по роли
                     if command in self._role_restricted_commands:
+                        # Ленивый импорт auth — чтобы избежать циклических зависимостей
+                        from .auth import get_user_by_vk_id, RBAC
                         user = await get_user_by_vk_id(event.user_id)
                         required_permission = self._role_restricted_commands[command]
                         if user and not RBAC.has_permission(user.role, required_permission):

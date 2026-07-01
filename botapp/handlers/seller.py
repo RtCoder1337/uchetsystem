@@ -7,16 +7,18 @@ import logging
 from decimal import Decimal
 from typing import Optional
 
-from botapp.dispatcher import Event
-from botapp.auth import get_user_by_vk_id
-from botapp.services.shift_service import (
+from ..dispatcher import Event
+from ..auth import get_user_by_vk_id
+from ..services.shift_service import (
     open_shift,
     close_shift,
     get_active_shift,
     get_shifts_for_user,
 )
-from botapp.services.point_service import get_user_point
-from botapp.config import config
+from ..services.point_service import get_user_point
+from ..auth import get_or_create_user
+from ..config import config
+from ..command_registry import register_command
 
 logger = logging.getLogger(__name__)
 
@@ -24,31 +26,15 @@ logger = logging.getLogger(__name__)
 _confirmations: dict = {}
 
 
-async def handle_seller_help(event: Event, args: str) -> str:
-    """Справка по командам продавца."""
-    return (
-        "🛒 **Команды продавца:**\n\n"
-        "🔹 /open_shift [начальный_баланс] — открыть смену\n"
-        "🔹 /close_shift <реальный_баланс> — закрыть смену\n"
-        "🔹 /my_shift — информация о текущей смене\n"
-        "🔹 /my_shifts — история моих смен\n"
-        "🔹 /my_point — моя торговая точка\n\n"
-        "⚠️ **Важно:**\n"
-        "• При открытии и закрытии смены требуется двойное подтверждение\n"
-        "• При закрытии смены необходимо прикрепить документ"
-    )
-
-
+@register_command("my_point", "Моя торговая точка", permission="manage_own_shift")
 async def handle_my_point(event: Event, args: str) -> str:
     """Показывает информацию о точке продавца."""
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return "❌ Пользователь не найден."
-
     point = await get_user_point(user.id)
     if not point:
         return "❌ У вас нет привязанной торговой точки. Обратитесь к администратору."
-
     return (
         f"📍 **Моя торговая точка:**\n\n"
         f"• ID: {point.id}\n"
@@ -59,26 +45,21 @@ async def handle_my_point(event: Event, args: str) -> str:
     )
 
 
+@register_command("open_shift", "Открыть смену", permission="manage_own_shift")
 async def handle_open_shift(event: Event, args: str) -> str:
-    """
-    Открывает новую смену с двойным подтверждением.
-    """
+    """Открывает новую смену с двойным подтверждением."""
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return "❌ Пользователь не найден."
-
     point = await get_user_point(user.id)
     if not point:
         return "❌ У вас нет привязанной торговой точки. Обратитесь к администратору."
-
     start_balance = Decimal("0.00")
     if args:
         try:
             start_balance = Decimal(args.strip().replace(",", "."))
         except Exception:
             pass
-
-    # Второй вызов — подтверждение
     confirmation = _confirmations.get(event.user_id, {})
     if confirmation.get("action") == "open_shift":
         del _confirmations[event.user_id]
@@ -88,14 +69,11 @@ async def handle_open_shift(event: Event, args: str) -> str:
             start_balance=start_balance,
         )
         return message
-
-    # Первый вызов — запрос подтверждения
     _confirmations[event.user_id] = {
         "action": "open_shift",
         "point_id": point.id,
         "start_balance": start_balance,
     }
-
     return (
         f"⚠️ **Подтвердите открытие смены**\n\n"
         f"📍 Точка: {point.name} ({point.code})\n"
@@ -105,29 +83,21 @@ async def handle_open_shift(event: Event, args: str) -> str:
     )
 
 
+@register_command("close_shift", "Закрыть смену", permission="manage_own_shift")
 async def handle_close_shift(event: Event, args: str) -> str:
-    """
-    Закрывает смену с двойным подтверждением.
-    Требуется обязательная загрузка документа.
-    """
+    """Закрывает смену с двойным подтверждением. Требуется документ."""
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return "❌ Пользователь не найден."
-
     point = await get_user_point(user.id)
     if not point:
         return "❌ У вас нет привязанной торговой точки."
-
-    # Ищем активную смену
     active_shift = await get_active_shift(point.id)
     if not active_shift:
         shifts = await get_shifts_for_user(user.id)
-        active_shift = next(
-            (s for s in shifts if s.status == config.SHIFT_STATUS_OPEN), None
-        )
+        active_shift = next((s for s in shifts if s.status == config.SHIFT_STATUS_OPEN), None)
         if not active_shift:
             return "❌ Нет открытых смен. Используйте /open_shift."
-
     if not args:
         return (
             f"⚠️ **Закрытие смены #{active_shift.id}**\n\n"
@@ -135,23 +105,15 @@ async def handle_close_shift(event: Event, args: str) -> str:
             f"Пример: /close_shift 15000.50\n\n"
             f"⚠️ Не забудьте прикрепить документ!"
         )
-
     try:
         real_balance = Decimal(args.strip().replace(",", "."))
     except Exception:
         return "❌ Некорректный баланс. Введите число (например: 15000.50)."
-
-    # Второй вызов — подтверждение
     confirmation = _confirmations.get(event.user_id, {})
     if confirmation.get("action") == "close_shift":
         del _confirmations[event.user_id]
-
         if not event.payload.get("document_path"):
-            return (
-                "❌ Необходимо прикрепить документ при закрытии смены!\n\n"
-                "Пожалуйста, отправьте файл вместе с командой /close_shift."
-            )
-
+            return "❌ Необходимо прикрепить документ при закрытии смены!\nПожалуйста, отправьте файл вместе с командой /close_shift."
         success, message, _ = await close_shift(
             shift_id=active_shift.id,
             user_id=user.id,
@@ -160,13 +122,10 @@ async def handle_close_shift(event: Event, args: str) -> str:
             document_name=event.payload.get("document_name", "document"),
         )
         return message
-
-    # Первый вызов — запрос подтверждения
     _confirmations[event.user_id] = {
         "action": "close_shift",
         "shift_id": active_shift.id,
     }
-
     return (
         f"⚠️ **Подтвердите закрытие смены #{active_shift.id}**\n\n"
         f"📍 Точка: {point.name} ({point.code})\n"
@@ -177,19 +136,16 @@ async def handle_close_shift(event: Event, args: str) -> str:
     )
 
 
+@register_command("my_shift", "Моя текущая смена", permission="manage_own_shift")
 async def handle_my_shift(event: Event, args: str) -> str:
     """Показывает информацию о текущей смене."""
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return "❌ Пользователь не найден."
-
     shifts = await get_shifts_for_user(user.id, limit=5)
     if not shifts:
         return "📭 У вас нет смен."
-
-    active = next(
-        (s for s in shifts if s.status == config.SHIFT_STATUS_OPEN), None
-    )
+    active = next((s for s in shifts if s.status == config.SHIFT_STATUS_OPEN), None)
     if active:
         return (
             f"🟢 **Текущая смена #{active.id}**\n\n"
@@ -197,8 +153,6 @@ async def handle_my_shift(event: Event, args: str) -> str:
             f"• Начало: {active.started_at.strftime('%d.%m.%Y %H:%M')}\n"
             f"• Баланс: {active.start_balance} ₽"
         )
-
-    # Последняя закрытая смена
     last = shifts[0]
     variance_str = (
         "✅ Совпало"
@@ -219,16 +173,15 @@ async def handle_my_shift(event: Event, args: str) -> str:
     )
 
 
+@register_command("my_shifts", "История моих смен", permission="manage_own_shift")
 async def handle_my_shifts(event: Event, args: str) -> str:
     """Показывает историю смен."""
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return "❌ Пользователь не найден."
-
     shifts = await get_shifts_for_user(user.id, limit=10)
     if not shifts:
         return "📭 У вас нет смен."
-
     lines = ["📋 **История смен:**\n"]
     for shift in shifts:
         status_icon = "🟢" if shift.status == config.SHIFT_STATUS_OPEN else "🔴"
@@ -237,10 +190,10 @@ async def handle_my_shifts(event: Event, args: str) -> str:
             f"  Начало: {shift.started_at.strftime('%d.%m.%Y %H:%M')}\n"
             f"  Вариация: {shift.variance or '—'} ₽\n"
         )
-
     return "\n".join(lines)
 
 
+@register_command("cancel", "Отменить текущее действие", permission="manage_own_shift")
 async def handle_cancel(event: Event, args: str) -> str:
     """Отменяет текущее действие."""
     if event.user_id in _confirmations:

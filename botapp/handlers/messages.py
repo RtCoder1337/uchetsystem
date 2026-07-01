@@ -8,106 +8,55 @@
 - Изоляция сбоев: ошибка в одном обработчике не влияет на другие
 """
 import logging
-from typing import Optional
+from typing import Optional, Tuple, Union
 
-from botapp.dispatcher import Event
-from botapp.utils import AsyncRetry, sanitize_text
+from ..dispatcher import Event
+from ..utils import AsyncRetry, sanitize_text
+from ..config import config
+from ..command_registry import COMMANDS, register_command
+from .navigation import handle_main_menu
+from ..session import session_manager
 
 logger = logging.getLogger(__name__)
 
 
-async def handle_start(event: Event, args: str) -> str:
+
+
+@register_command("start", "Начать")
+async def handle_start(event: Event, args: str) -> Tuple[str, Optional[dict]]:
     """
     Обработчик команды /start.
-    Выводит приветственное сообщение.
+    Показывает главное меню с inline-кнопками в зависимости от роли.
     """
-    return (
-        "👋 Привет! Я VK бот.\n\n"
-        "Я работаю на асинхронной Event-Driven архитектуре:\n"
-        "  • Синхронность на границе (быстрый ответ)\n"
-        "  • Асинхронность внутри (отказоустойчивость)\n"
-        "  • Изоляция сбоев (один сервис не ломает другие)\n\n"
-        "Введите /help для списка команд."
-    )
+    return await handle_main_menu(event)
 
 
-async def handle_help(event: Event, args: str) -> str:
+@register_command("help", "Справка")
+async def handle_help(event: Event, args: str) -> Tuple[str, Optional[dict]]:
     """
     Обработчик команды /help.
-    Показывает список доступных команд.
+    Показывает главное меню с inline-кнопками в зависимости от роли.
     """
-    return (
-        "📋 Доступные команды:\n\n"
-        "🔹 /start — приветствие\n"
-        "🔹 /help — эта справка\n"
-        "🔹 /echo <текст> — эхо-тест (проверка работы)\n"
-        "🔹 /calculate <выражение> — математические вычисления\n"
-        "🔹 /info — информация о боте\n\n"
-        "📌 Просто отправьте текст — бот ответит в режиме диалога."
-    )
+    return await handle_main_menu(event)
 
 
-async def handle_echo(event: Event, args: str) -> str:
+@register_command("menu", "Главное меню")
+async def handle_menu(event: Event, args: str) -> Tuple[str, Optional[dict]]:
     """
-    Обработчик команды /echo.
-    Возвращает текст, отправленный пользователем (для тестирования).
+    Обработчик команды /menu.
+    Возвращает главное меню с inline-кнопками в зависимости от роли.
     """
-    if not args:
-        return "✏️ Использование: /echo <текст>\n\nПример: /echo Привет, мир!"
-
-    text = sanitize_text(args)
-    return f"🔊 Эхо: {text}"
+    return await handle_main_menu(event)
 
 
-@AsyncRetry(max_retries=2, delay=0.5)
-async def handle_calculate(event: Event, args: str) -> str:
-    """
-    Обработчик команды /calculate.
-    Выполняет математические вычисления.
-    Принцип: изоляция сбоев — сервис calculate может упасть, бот продолжит работу.
-    """
-    if not args:
-        return (
-            "🧮 Использование: /calculate <выражение>\n\n"
-            "Примеры:\n"
-            "  /calculate 2 + 2\n"
-            "  /calculate 15 * 3\n"
-            "  /calculate (100 + 200) / 3"
-        )
-
-    expression = sanitize_text(args)
-
-    try:
-        # Безопасное вычисление математического выражения
-        # Разрешены только: цифры, операторы + - * / ( ) . пробел
-        allowed_chars = set("0123456789+-*/(). ")
-        if not all(c in allowed_chars for c in expression):
-            raise ValueError("Недопустимые символы в выражении")
-
-        result = eval(expression, {"__builtins__": {}}, {})
-        return f"🧮 Результат: {expression} = **{result}**"
-
-    except ZeroDivisionError:
-        return "⚠️ Ошибка: деление на ноль!"
-    except (SyntaxError, ValueError) as e:
-        return f"⚠️ Ошибка в выражении: {e}"
-    except Exception as e:
-        logger.error("Calculate error: %s", e)
-        return (
-            "⚠️ Не удалось вычислить выражение. "
-            "Проверьте формат и попробуйте снова."
-        )
-
-
+@register_command("info", "Информация о боте")
 async def handle_info(event: Event, args: str) -> str:
     """
     Обработчик команды /info.
     Показывает информацию о состоянии бота.
     """
-    from botapp.dispatcher import dispatcher
-
+    from ..dispatcher import dispatcher
     queue_size = await dispatcher.get_queue_size()
-
     return (
         "🤖 Информация о боте:\n\n"
         f"• Архитектура: Event-Driven (EDA)\n"
@@ -122,47 +71,146 @@ async def handle_info(event: Event, args: str) -> str:
     )
 
 
-async def handle_default_text(event: Event) -> Optional[str]:
+@register_command("echo", "Эхо-тест")
+async def handle_echo(event: Event, args: str) -> str:
+    """
+    Обработчик команды /echo.
+    Возвращает текст, отправленный пользователем (для тестирования).
+    """
+    if not args:
+        return "✏️ Использование: /echo <текст>\n\nПример: /echo Привет, мир!"
+    text = sanitize_text(args)
+    return f"🔊 Эхо: {text}"
+
+
+@AsyncRetry(max_retries=2, delay=0.5)
+@register_command("calculate", "Математические вычисления")
+async def handle_calculate(event: Event, args: str) -> str:
+    """
+    Обработчик команды /calculate.
+    Выполняет математические вычисления.
+    """
+    if not args:
+        return (
+            "🧮 Использование: /calculate <выражение>\n\n"
+            "Примеры:\n"
+            "  /calculate 2 + 2\n"
+            "  /calculate 15 * 3\n"
+            "  /calculate (100 + 200) / 3"
+        )
+    expression = sanitize_text(args)
+    try:
+        allowed_chars = set("0123456789+-*/(). ")
+        if not all(c in allowed_chars for c in expression):
+            raise ValueError("Недопустимые символы в выражении")
+        result = eval(expression, {"__builtins__": {}}, {})
+        return f"🧮 Результат: {expression} = **{result}**"
+    except ZeroDivisionError:
+        return "⚠️ Ошибка: деление на ноль!"
+    except (SyntaxError, ValueError) as e:
+        return f"⚠️ Ошибка в выражении: {e}"
+    except Exception as e:
+        logger.error("Calculate error: %s", e)
+        return "⚠️ Не удалось вычислить выражение. Проверьте формат."
+
+
+async def handle_default_text(event: Event) -> Union[str, Tuple[str, Optional[dict]], None]:
     """
     Обработчик текстовых сообщений (без команды).
     Отвечает в режиме диалога.
     """
     text = sanitize_text(event.text)
-
     if not text:
         return None
 
-    # Простой диалоговый движок на основе ключевых слов
     text_lower = text.lower()
 
+    # Обработка специальных ожиданий ввода
+    session = session_manager.get_session(event.user_id)
+    if session.awaiting_text_input:
+        action = session.text_input_action
+        if action == "admin_add_user_vk_id":
+            vk_id_str = text.strip()
+            if not vk_id_str.isdigit():
+                return "❌ VK ID должен быть числом. Попробуйте ещё раз:", None
+            vk_id = int(vk_id_str)
+            session.pending_add_user_data["vk_id"] = vk_id
+            session_manager.set_awaiting_text(event.user_id, "")
+            from ..vk_keyboard import VKKeyboard
+            kb = VKKeyboard()
+            kb.add_callback_button("👑 Администратор", {"cmd": "admin_add_user_create", "role": config.ROLE_ADMIN}, color="primary")
+            kb.add_callback_button("🔍 Супервайзер", {"cmd": "admin_add_user_create", "role": config.ROLE_SUPERVISOR}, color="primary")
+            kb.add_callback_button("🛒 Продавец", {"cmd": "admin_add_user_create", "role": config.ROLE_SELLER}, color="primary")
+            kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
+            return (
+                f"👤 **Добавление пользователя (VK ID: {vk_id})**\n\nВыберите роль:",
+                kb.get_keyboard()
+            )
+        elif action == "supervisor_add_seller_vk_id":
+            vk_id_str = text.strip()
+            if not vk_id_str.isdigit():
+                return "❌ VK ID должен быть числом. Попробуйте ещё раз:", None
+            vk_id = int(vk_id_str)
+            from ..auth import get_or_create_user
+            user = await get_or_create_user(vk_id=vk_id, username=f"user_{vk_id}", role=config.ROLE_SELLER)
+            session_manager.set_awaiting_text(event.user_id, None)
+            session.pending_add_user_data = {}
+            session.clear_navigation()
+            from ..handlers.navigation import build_seller_main_menu
+            kb = build_seller_main_menu(False)
+            return (
+                f"✅ Продавец создан!\n\nVK ID: {vk_id}\nРоль: 🛒 Продавец\nUsername: {user.username}",
+                kb.get_keyboard()
+            )
+        elif action == "close_shift_balance":
+            try:
+                balance = float(text.strip().replace(",", "."))
+                if balance < 0:
+                    raise ValueError
+            except ValueError:
+                return "⚠️ Неверный формат. Введите число (например: 15000.50):", None
+            from ..auth import get_user_by_vk_id
+            user = await get_user_by_vk_id(event.user_id)
+            if not user:
+                return "❌ Пользователь не найден.", None
+            session = session_manager.get_session(event.user_id)
+            shift_id = session.pending_data.get("shift_id")
+            if not shift_id:
+                return "❌ Ошибка: смена не выбрана.", None
+            from decimal import Decimal
+            from ..services.shift_service import close_shift
+            success, message, _ = await close_shift(
+                shift_id=shift_id,
+                user_id=user.id,
+                real_balance=Decimal(str(balance)),
+                document_path="",
+                document_name="document",
+            )
+            session.clear_pending()
+            session.clear_navigation()
+            from ..handlers.navigation import build_seller_main_menu
+            kb = build_seller_main_menu(False)
+            return message, kb.get_keyboard()
+        else:
+            session_manager.set_awaiting_text(event.user_id, "")
+            return await handle_main_menu(event)
+
+    # Обработка кнопки «Начать» (как /start)
+    if text_lower in {"начать", "start", "старт"}:
+        return await handle_main_menu(event)
+
     if "привет" in text_lower or "здравствуй" in text_lower or "хай" in text_lower:
-        return f"👋 Привет! Чем могу помочь? Напишите /help для списка команд."
-
+        return f"� Привет! Чем могу помочь? Напишите /help для списка команд."
     elif "как дела" in text_lower or "как ты" in text_lower:
-        return (
-            "💪 Всё отлично! Работаю в асинхронном режиме, "
-            "очередь задач не переполнена. Готов помочь!"
-        )
-
+        return "💪 Всё отлично! Работаю в асинхронном режиме, очередь не переполнена. Готов помочь!"
     elif "спасиб" in text_lower or "благодар" in text_lower:
         return "🙌 Всегда пожалуйста! Обращайтесь."
-
     elif "пока" in text_lower or "до свидания" in text_lower:
         return "👋 До свидания! Буду рядом, если понадоблюсь."
-
     elif "бот" in text_lower:
-        return (
-            "🤖 Да, я бот! Работаю на архитектуре Event-Driven.\n"
-            "Синхронность на границе, асинхронность внутри. "
-            "Надёжно и масштабируемо!"
-        )
-
+        return "🤖 Да, я бот! Работаю на архитектуре Event-Driven. Синхронность на границе, асинхронность внутри."
     elif "calculate" in text_lower or "вычисл" in text_lower or "посчитай" in text_lower:
-        return (
-            "🧮 Хотите что-то вычислить? Используйте команду /calculate\n"
-            "Например: /calculate 2 + 2 * 3"
-        )
-
+        return "🧮 Хотите что-то вычислить? Используйте команду /calculate\nНапример: /calculate 2 + 2 * 3"
     else:
         return (
             f"🤔 Вы написали: \"{text[:100]}\"\n\n"

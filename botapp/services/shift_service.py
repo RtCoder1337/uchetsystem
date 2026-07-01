@@ -8,15 +8,13 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
-from sqlalchemy import select, and_, func as sa_func
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func
 
-from botapp.config import config
-from botapp.database import async_session_factory
-from botapp.models.shift import SalesShift, ShiftDocument
-from botapp.models.point import Point
-from botapp.models.user import User
-from botapp.models.supervisor_assignment import SupervisorAssignment
+from ..config import config
+from ..database import async_session_factory
+from ..models.shift import SalesShift, ShiftDocument
+from ..models.supervisor_assignment import SupervisorAssignment
+from ..models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +75,10 @@ async def open_shift(
 
 async def close_shift(
     shift_id: int,
-    user_id: int,
+    user_id: int,  # unused, kept for interface consistency
     real_balance: Decimal,
-    document_path: str,
-    document_name: str,
+    document_path: str = "",
+    document_name: str = "document",
     total_sales: Optional[Decimal] = None,
     total_returns: Optional[Decimal] = None,
 ) -> Tuple[bool, str, Optional[SalesShift]]:
@@ -131,17 +129,15 @@ async def close_shift(
         session.add(doc)
         await session.commit()
         await session.refresh(shift)
-
-        variance_str = (
-            var = shift.variance
-            f"✅ Всё сходится!"
-            if var == 0
-            else (
-                f"⚠️ Переплата: +{abs(shift.variance)} ₽"
-                if shift.variance > 0
-                else f"⚠️ Недостача: -{abs(shift.variance)} ₽"
-            )
-        )
+        var = shift.variance
+        if var is None:
+            variance_str = "❌ Вариация не рассчитана"
+        elif var == Decimal(0):
+            variance_str = "✅ Всё сходится!"
+        elif var > Decimal(0):
+            variance_str = f"⚠️ Переплата: +{abs(var)} ₽"
+        else:
+            variance_str = f"⚠️ Недостача: -{abs(var)} ₽"
 
         logger.info(
             "Shift closed: id=%d, expected=%s, real=%s, variance=%s",
@@ -184,6 +180,120 @@ async def get_shifts_for_supervisor(
         return list(result.scalars().all())
 
 
+async def get_shifts_for_supervisor_by_point(
+    supervisor_id: int,
+    point_id: int,
+    limit: int = 20,
+) -> Tuple[List[SalesShift], Decimal]:
+    """
+    Возвращает смены для конкретной точки супервайзера + общий доход по точке.
+    """
+    async with async_session_factory() as session:
+        # Проверяем, что точка принадлежит супервайзеру
+        check = await session.execute(
+            select(SupervisorAssignment).where(
+                SupervisorAssignment.supervisor_id == supervisor_id,
+                SupervisorAssignment.point_id == point_id,
+            )
+        )
+        if not check.scalar_one_or_none():
+            return [], Decimal("0.00")
+
+        result = await session.execute(
+            select(SalesShift)
+            .where(SalesShift.point_id == point_id)
+            .order_by(SalesShift.started_at.desc())
+            .limit(limit)
+        )
+        shifts = list(result.scalars().all())
+        total_income = Decimal(sum(s.total_sales or 0 for s in shifts))
+        return shifts, total_income
+
+
+async def get_supervisor_points_with_income(
+    supervisor_id: int,
+) -> List[Tuple]:
+    """
+    Возвращает список (Point, Decimal total_income) для всех точек супервайзера.
+    """
+    from ..models.point import Point
+
+    async with async_session_factory() as session:
+        # Все точки супервайзера
+        result = await session.execute(
+            select(Point)
+            .join(SupervisorAssignment, SupervisorAssignment.point_id == Point.id)
+            .where(
+                SupervisorAssignment.supervisor_id == supervisor_id,
+                Point.is_active == True,
+            )
+            .order_by(Point.name)
+        )
+        points = list(result.scalars().all())
+
+        # Для каждой точки считаем общий доход
+        result = []
+        for point in points:
+            income_result = await session.execute(
+                select(func.coalesce(func.sum(SalesShift.total_sales), 0))
+                .where(SalesShift.point_id == point.id)
+            )
+            total_income = income_result.scalar() or 0
+            result.append((point, total_income))
+
+        return result
+
+
+async def get_users_for_supervisor(supervisor_id: int) -> List[User]:
+    """
+    Возвращает всех пользователей, которые работали смены на точках супервайзера.
+    """
+    async with async_session_factory() as session:
+        # Точки супервайзера
+        points_subq = select(SupervisorAssignment.point_id).where(
+            SupervisorAssignment.supervisor_id == supervisor_id
+        ).scalar_subquery()
+
+        # Пользователи, которые открывали смены на этих точках
+        result = await session.execute(
+            select(User)
+            .join(SalesShift, SalesShift.user_id == User.id)
+            .where(SalesShift.point_id.in_(points_subq))
+            .where(User.id.isnot(None))
+            .distinct()
+            .order_by(User.username)
+        )
+        return list(result.scalars().all())
+
+
+async def get_user_shifts_for_supervisor(
+    user_id: int,
+    supervisor_id: int,
+    limit: int = 20,
+) -> Tuple[List[SalesShift], Decimal]:
+    """
+    Возвращает смены конкретного пользователя на точках супервайзера + общая выручка.
+    """
+    async with async_session_factory() as session:
+        # Точки супервайзера
+        points_subq = select(SupervisorAssignment.point_id).where(
+            SupervisorAssignment.supervisor_id == supervisor_id
+        ).scalar_subquery()
+
+        result = await session.execute(
+            select(SalesShift)
+            .where(
+                SalesShift.user_id == user_id,
+                SalesShift.point_id.in_(points_subq),
+            )
+            .order_by(SalesShift.started_at.desc())
+            .limit(limit)
+        )
+        shifts = list(result.scalars().all())
+        total_revenue = Decimal(sum(s.total_sales or 0 for s in shifts))
+        return shifts, total_revenue
+
+
 async def get_shifts_for_user(
     user_id: int,
     limit: int = 10,
@@ -197,3 +307,102 @@ async def get_shifts_for_user(
             .limit(limit)
         )
         return list(result.scalars().all())
+
+
+async def get_all_shifts(limit: int = 20) -> List[SalesShift]:
+    """Возвращает последние смены по всем точкам (для админа)."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(SalesShift)
+            .order_by(SalesShift.started_at.desc())
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+
+async def get_shifts_by_date(date_str: str) -> List[SalesShift]:
+    """Возвращает смены за конкретную дату."""
+    from datetime import datetime
+    try:
+        day_start = datetime.strptime(date_str, "%Y-%m-%d")
+        day_end = day_start.replace(hour=23, minute=59, second=59)
+    except ValueError:
+        return []
+
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(SalesShift)
+            .where(
+                SalesShift.started_at >= day_start,
+                SalesShift.started_at <= day_end,
+            )
+            .order_by(SalesShift.point_id)
+        )
+        return list(result.scalars().all())
+
+
+async def get_shifts_for_point(point_id: int, limit: int = 10) -> List[SalesShift]:
+    """Возвращает последние смены по конкретной точке."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(SalesShift)
+            .where(SalesShift.point_id == point_id)
+            .order_by(SalesShift.started_at.desc())
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+
+async def get_point_total_profit(point_id: int) -> Decimal:
+    """
+    Возвращает общую выручку (proceeds_cash + proceeds_no_cash)
+    по всем закрытым сменам для указанной точки.
+    """
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(
+                func.coalesce(func.sum(SalesShift.proceeds_cash), 0)
+                + func.coalesce(func.sum(SalesShift.proceeds_no_cash), 0)
+            )
+            .where(
+                SalesShift.point_id == point_id,
+                SalesShift.status == config.SHIFT_STATUS_CLOSED,
+            )
+        )
+        total = result.scalar() or 0
+        return Decimal(str(total))
+
+
+async def get_shift_stats() -> dict:
+    """Возвращает сводную статистику по всем сменам."""
+    from sqlalchemy import func
+
+    async with async_session_factory() as session:
+        total = await session.execute(select(func.count(SalesShift.id)))
+        total_count = total.scalar() or 0
+
+        open_count_result = await session.execute(
+            select(func.count(SalesShift.id)).where(
+                SalesShift.status == config.SHIFT_STATUS_OPEN
+            )
+        )
+        open_count = open_count_result.scalar() or 0
+
+        closed_count_result = await session.execute(
+            select(func.count(SalesShift.id)).where(
+                SalesShift.status == config.SHIFT_STATUS_CLOSED
+            )
+        )
+        closed_count = closed_count_result.scalar() or 0
+
+        sales_sum_result = await session.execute(
+            select(func.sum(SalesShift.total_sales))
+        )
+        total_sales = sales_sum_result.scalar() or 0
+
+        return {
+            "total": total_count,
+            "open": open_count,
+            "closed": closed_count,
+            "total_sales": float(total_sales),
+        }

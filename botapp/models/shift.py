@@ -18,12 +18,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from botapp.database import Base
-from botapp.config import config
+from ..database import Base
+from ..config import config
 
 if TYPE_CHECKING:
-    from botapp.models.user import User
-    from botapp.models.point import Point
+    from ..models.user import User
+    from ..models.point import Point
 
 
 class SalesShift(Base):
@@ -33,8 +33,8 @@ class SalesShift(Base):
     point_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("points.id"), nullable=False, index=True
     )
-    user_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("users.id"), nullable=False, index=True
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=True, index=True
     )
     status: Mapped[str] = mapped_column(
         String(20),
@@ -73,11 +73,19 @@ class SalesShift(Base):
         Numeric(12, 2), nullable=True, default=Decimal("0.00"),
         comment="Сумма возвратов за смену"
     )
+    proceeds_cash: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(12, 2), nullable=True, default=Decimal("0.00"),
+        comment="Наличная выручка (из МойСклад)"
+    )
+    proceeds_no_cash: Mapped[Optional[Decimal]] = mapped_column(
+        Numeric(12, 2), nullable=True, default=Decimal("0.00"),
+        comment="Безналичная выручка (из МойСклад)"
+    )
     note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Отношения
     point: Mapped["Point"] = relationship(back_populates="shifts")
-    user: Mapped["User"] = relationship(back_populates="shifts")
+    user: Mapped[Optional["User"]] = relationship(back_populates="shifts")
     documents: Mapped[List["ShiftDocument"]] = relationship(
         back_populates="shift", cascade="all, delete-orphan"
     )

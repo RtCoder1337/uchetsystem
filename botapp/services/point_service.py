@@ -7,11 +7,12 @@ from typing import List, Optional, Tuple
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from botapp.database import async_session_factory
-from botapp.models.city import City
-from botapp.models.point import Point
-from botapp.models.user import User
-from botapp.models.supervisor_assignment import SupervisorAssignment
+from ..database import async_session_factory
+from ..models.city import City
+from ..models.point import Point
+from ..models.user import User
+from ..models.supervisor_assignment import SupervisorAssignment
+from ..models.user_assignment import UserAssignment
 
 logger = logging.getLogger(__name__)
 
@@ -165,12 +166,45 @@ async def assign_supervisor_to_city(
 
 
 async def get_user_point(user_id: int) -> Optional[Point]:
-    """Возвращает точку, привязанную к пользователю (для продавца)."""
+    """Возвращает точку, привязанную к пользователю (для продавца) через user_assignments."""
     async with async_session_factory() as session:
         result = await session.execute(
-            select(Point).where(
-                Point.assigned_user_id == user_id,
+            select(Point)
+            .join(UserAssignment, UserAssignment.point_id == Point.id)
+            .where(
+                UserAssignment.user_id == user_id,
                 Point.is_active == True,
             )
+        )
+        return result.scalar_one_or_none()
+
+
+async def get_all_points() -> List[Point]:
+    """Возвращает все активные торговые точки (для админа)."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(Point)
+            .where(Point.is_active == True)
+            .order_by(Point.name)
+        )
+        return list(result.scalars().all())
+
+
+async def get_all_users() -> List:
+    """Возвращает всех пользователей (для админа)."""
+    from ..models.user import User
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(User)
+            .order_by(User.role, User.username)
+        )
+        return list(result.scalars().all())
+
+
+async def get_point_by_id(point_id: int) -> Optional[Point]:
+    """Возвращает точку по её ID."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(Point).where(Point.id == point_id)
         )
         return result.scalar_one_or_none()

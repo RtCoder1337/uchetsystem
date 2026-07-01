@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import DateTime, Enum, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from botapp.database import Base
-from botapp.config import config
+from ..database import Base
+from ..config import config
 
 if TYPE_CHECKING:
-    from botapp.models.point import Point
-    from botapp.models.supervisor_assignment import SupervisorAssignment
-    from botapp.models.shift import SalesShift
+    from ..models.point import Point
+    from ..models.supervisor_assignment import SupervisorAssignment
+    from ..models.shift import SalesShift
+    from ..models.user_assignment import UserAssignment
 
 
 class User(Base):
@@ -33,9 +34,6 @@ class User(Base):
         nullable=False,
         default=config.ROLE_SELLER,
     )
-    city_id: Mapped[Optional[int]] = mapped_column(
-        Integer, nullable=True, comment="Город, к которому привязан пользователь"
-    )
     is_active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -50,6 +48,9 @@ class User(Base):
     )
     assigned_points: Mapped[List["Point"]] = relationship(
         back_populates="assigned_user", foreign_keys="Point.assigned_user_id"
+    )
+    point_assignments: Mapped[List["UserAssignment"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
     )
     shifts: Mapped[List["SalesShift"]] = relationship(back_populates="user")
 

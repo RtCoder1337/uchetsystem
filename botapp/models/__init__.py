@@ -3,17 +3,19 @@
 Таблицы соответствуют PDF-спецификации:
 - Users, Cities, Points, SupervisorAssignments, SalesShifts, ShiftDocuments
 """
-from botapp.models.user import User
-from botapp.models.city import City
-from botapp.models.point import Point
-from botapp.models.supervisor_assignment import SupervisorAssignment
-from botapp.models.shift import SalesShift, ShiftDocument
+from .user import User
+from .city import City
+from .point import Point
+from .supervisor_assignment import SupervisorAssignment
+from .user_assignment import UserAssignment
+from .shift import SalesShift, ShiftDocument
 
 __all__ = [
     "User",
     "City",
     "Point",
     "SupervisorAssignment",
+    "UserAssignment",
     "SalesShift",
     "ShiftDocument",
 ]

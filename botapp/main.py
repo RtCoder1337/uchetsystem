@@ -1,54 +1,39 @@
 """
 Точка входа VK бота.
 Инициализация БД, регистрация RBAC-обработчиков, запуск LongPoll.
+Поддерживает как text-команды, так и inline callback-события.
 """
 import asyncio
 import logging
 import sys
+import random
+import json
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 from typing import Dict, Any, Optional
 
 import aiohttp
+from aiohttp import ClientOSError, ClientConnectionError
 
-from botapp.config import config
-from botapp.dispatcher import Event, dispatcher
-from botapp.database import init_db, setup_rls, dispose_db
-from botapp.auth import get_or_create_user
+if __name__ == "__main__" and __package__ is None:
+    import subprocess
 
-# Общие обработчики
-from botapp.handlers.messages import (
-    handle_start,
-    handle_help,
-    handle_info,
-    handle_default_text,
-)
-# Администратор
-from botapp.handlers.admin import (
-    handle_admin_help,
-    handle_add_city,
-    handle_cities,
-    handle_add_point,
-    handle_set_role,
-    handle_user_info,
-    handle_assign_point,
-    handle_assign_city,
-)
-# Супервайзер
-from botapp.handlers.supervisor import (
-    handle_supervisor_help,
-    handle_my_points,
-    handle_supervisor_shifts,
-    handle_active_shifts,
-)
-# Продавец
-from botapp.handlers.seller import (
-    handle_seller_help,
-    handle_my_point,
-    handle_open_shift,
-    handle_close_shift,
-    handle_my_shift,
-    handle_my_shifts,
-    handle_cancel,
-)
+    sys.exit(
+        subprocess.run([sys.executable, "-m", "botapp.main"] + sys.argv[1:]).returncode
+    )
+
+from .config import config
+from .dispatcher import Event, dispatcher
+from .database import init_db, setup_rls, dispose_db
+from .auth import get_or_create_user
+from .command_registry import COMMANDS
+from .session import session_manager
+from myskladapi.scheduler import create_scheduler
+
+# Импортируем все обработчики через пакет, чтобы декораторы выполнились
+from .handlers import messages, admin, supervisor, seller, navigation
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL),
@@ -60,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 
 class VKBotClient:
-    """Клиент для VK LongPoll API."""
+    """Клиент для VK LongPoll API с поддержкой inline-клавиатур."""
 
     def __init__(self):
         self._session: Optional[aiohttp.ClientSession] = None
@@ -69,36 +54,150 @@ class VKBotClient:
         self._key: Optional[str] = None
         self._running = False
 
-    async def _get_longpoll_server(self) -> Dict[str, Any]:
+    async def _api_request(self, method: str, params: Dict[str, Any], retries: int = 3) -> Dict[str, Any]:
+        """Универсальный метод для вызова VK API с повторными попытками при сетевых ошибках.
+        Использует POST для больших методов (send, edit), иначе GET.
+        При исчерпании попыток возвращает словарь с ошибкой, не выбрасывает исключение."""
         assert self._session is not None, "Session not initialized"
-        url = "https://api.vk.com/method/groups.getLongPollServer"
-        params = {
-            "group_id": config.VK_GROUP_ID,
-            "access_token": config.VK_GROUP_TOKEN,
-            "v": config.VK_API_VERSION,
-        }
-        async with self._session.get(url, params=params) as response:
-            data = await response.json()
-            if "error" in data:
-                raise RuntimeError(f"VK API error: {data['error'].get('error_msg', 'Unknown')}")
-            return data["response"]
+        url = f"https://api.vk.com/method/{method}"
+        params["access_token"] = config.VK_GROUP_TOKEN
+        params["v"] = config.VK_API_VERSION
 
-    async def _send_message(self, peer_id: int, message: str) -> bool:
-        assert self._session is not None, "Session not initialized"
-        url = "https://api.vk.com/method/messages.send"
-        params = {
+        # Методы, которые могут иметь большие payload (длинный текст + клавиатура)
+        post_methods = {"messages.send", "messages.edit", "messages.sendMessageEventAnswer"}
+
+        last_error = None
+        for attempt in range(retries):
+            try:
+                if method in post_methods:
+                    async with self._session.post(url, data=params) as response:
+                        data = await response.json()
+                else:
+                    async with self._session.get(url, params=params) as response:
+                        data = await response.json()
+                return data
+            except (ClientOSError, ClientConnectionError, TimeoutError, asyncio.TimeoutError) as e:
+                last_error = e
+                if attempt < retries - 1:
+                    wait = 2 ** attempt
+                    logger.warning(
+                        "API request %s failed (attempt %d/%d): %s. Retrying in %ds...",
+                        method, attempt + 1, retries, e, wait,
+                    )
+                    await asyncio.sleep(wait)
+            except Exception as e:
+                last_error = e
+                if attempt < retries - 1:
+                    wait = 2 ** attempt
+                    logger.warning(
+                        "API request %s unexpected error (attempt %d/%d): %s. Retrying in %ds...",
+                        method, attempt + 1, retries, e, wait,
+                    )
+                    await asyncio.sleep(wait)
+                else:
+                    logger.error(
+                        "API request %s failed after %d attempts: %s",
+                        method, retries, e,
+                    )
+                    return {"error": {"error_code": -1, "error_msg": str(e)}}
+
+        logger.error(
+            "API request %s failed after %d attempts: %s",
+            method, retries, last_error,
+        )
+        return {"error": {"error_code": -1, "error_msg": str(last_error)}}
+
+    async def _get_longpoll_server(self) -> Dict[str, Any]:
+        data = await self._api_request(
+            "groups.getLongPollServer", {"group_id": config.VK_GROUP_ID}
+        )
+        if "error" in data:
+            raise RuntimeError(
+                f"VK API error: {data['error'].get('error_msg', 'Unknown')}"
+            )
+        return data["response"]
+
+    async def _send_message(
+        self,
+        peer_id: int,
+        message: str,
+        keyboard: Optional[dict] = None,
+        attachment: Optional[str] = None,
+    ) -> Optional[int]:
+        """Отправляет сообщение. Возвращает message_id или None при ошибке."""
+        params: Dict[str, Any] = {
             "peer_id": peer_id,
             "message": message,
-            "random_id": 0,
-            "access_token": config.VK_GROUP_TOKEN,
-            "v": config.VK_API_VERSION,
+            "random_id": random.randint(0, 2**63),
         }
-        async with self._session.get(url, params=params) as response:
-            data = await response.json()
-            if "error" in data:
-                logger.error("Failed to send to %d: %s", peer_id, data["error"].get("error_msg", ""))
-                return False
-            return True
+        if keyboard is None:
+            params["keyboard"] = "{}"
+        else:
+            params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+        if attachment:
+            params["attachment"] = attachment
+
+        data = await self._api_request("messages.send", params)
+        if "error" in data:
+            logger.error(
+                "Failed to send to %d: %s", peer_id, data["error"].get("error_msg", "")
+            )
+            return None
+        return data.get("response")
+
+    async def _edit_message(
+        self,
+        peer_id: int,
+        message_id: int,
+        message: str,
+        keyboard: Optional[dict] = None,
+    ) -> bool:
+        """Редактирует существующее сообщение (для обновления меню)."""
+        params: Dict[str, Any] = {
+            "peer_id": peer_id,
+            "message_id": message_id,
+            "message": message,
+        }
+        if keyboard is None:
+            params["keyboard"] = "{}"
+        else:
+            params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+
+        data = await self._api_request("messages.edit", params)
+        if "error" in data:
+            logger.error(
+                "Failed to edit message %d: %s",
+                message_id,
+                data["error"].get("error_msg", ""),
+            )
+            return False
+        return True
+
+    async def _answer_callback(
+        self,
+        event_id: str,
+        user_id: int,
+        peer_id: int,
+        event_data: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Отвечает на callback-событие (чтобы убрать индикатор загрузки).
+        """
+        params: Dict[str, Any] = {
+            "event_id": event_id,
+            "user_id": user_id,
+            "peer_id": peer_id,
+        }
+        if event_data:
+            params["event_data"] = json.dumps(event_data, ensure_ascii=False)
+
+        data = await self._api_request("messages.sendMessageEventAnswer", params)
+        if "error" in data:
+            logger.error(
+                "Failed to answer callback: %s", data["error"].get("error_msg", "")
+            )
+            return False
+        return True
 
     async def _poll_events(self) -> list:
         assert self._session is not None, "Session not initialized"
@@ -135,73 +234,146 @@ class VKBotClient:
         self._ts = sd["ts"]
         logger.info("LongPoll initialized")
 
-    def _parse_event(self, update: list) -> Optional[Event]:
-        if not update or len(update) < 3:
+    def _parse_event(self, update) -> Optional[Event]:
+        """Парсит событие из LongPoll (поддерживает объектный и массивный форматы)."""
+        if isinstance(update, dict):
+            event_type = update.get("type")
+            if event_type == "message_new":
+                msg = update["object"]["message"]
+                if msg.get("out", 0) != 0:
+                    return None
+                return Event(
+                    event_id=msg.get("conversation_message_id") or msg["id"],
+                    user_id=msg["from_id"],
+                    peer_id=msg["peer_id"],
+                    text=msg.get("text", ""),
+                    payload={},
+                    is_callback=False,
+                    raw_event=update,
+                )
+            elif event_type == "message_event":
+                """
+                Событие от inline-кнопки (callback).
+                VK API формат:
+                {
+                    "type": "message_event",
+                    "object": {
+                        "user_id": int,
+                        "peer_id": int,
+                        "event_id": str,
+                        "payload": str (JSON),
+                        "conversation_message_id": int,
+                        ...
+                    }
+                }
+                """
+                obj = update.get("object", {})
+                payload_str = obj.get("payload", "{}")
+                try:
+                    payload = (
+                        json.loads(payload_str) if isinstance(payload_str, str) else payload_str
+                    )
+                except json.JSONDecodeError:
+                    payload = {}
+
+                return Event(
+                    event_id=obj.get("conversation_message_id", 0),
+                    user_id=obj.get("user_id", 0),
+                    peer_id=obj.get("peer_id", 0),
+                    text="",  # callback не содержит текста
+                    payload=payload,
+                    is_callback=True,
+                    callback_event_id=obj.get("event_id"),
+                    raw_event=update,
+                )
             return None
-        if update[0] != 4:
-            return None
-        event_id = update[1]
-        flags = update[2]
-        peer_id = update[3]
-        text = update[5] if len(update) > 5 else ""
-        if not (flags & 2) or (flags & 512):
-            return None
-        return Event(event_id=event_id, user_id=peer_id, peer_id=peer_id, text=text)
+
+        elif isinstance(update, list) and len(update) >= 6:
+            if update[0] != 4:
+                return None
+            flags = update[2]
+            if (flags & 2) or (flags & 4):
+                return None
+            peer_id = update[3]
+            text = update[5] if update[5] else ""
+            return Event(
+                event_id=update[1],
+                user_id=peer_id,
+                peer_id=peer_id,
+                text=text,
+                payload={},
+                is_callback=False,
+            )
+        return None
 
     def _register_handlers(self):
-        """Регистрирует все обработчики команд с учётом ролей."""
+        """Регистрирует все команды из реестра с RBAC-ограничениями."""
+        for cmd in COMMANDS:
+            dispatcher.register_command(cmd.name, cmd.handler)
+            if cmd.permission is not None:
+                dispatcher.restrict_command(cmd.name, cmd.permission)
+        dispatcher.register_default_handler(messages.handle_default_text)
+        logger.info(f"Registered {len(COMMANDS)} commands")
 
-        # Общие команды (для всех ролей)
-        dispatcher.register_command("start", handle_start)
-        dispatcher.register_command("info", handle_info)
-        dispatcher.register_default_handler(handle_default_text)
+    async def _process_callback(self, event: Event) -> None:
+        """
+        Обрабатывает callback-событие от inline-кнопки.
+        1. Отвечает на callback (убирает индикатор загрузки)
+        2. Маршрутизирует к навигационному хендлеру
+        3. Отправляет/редактирует сообщение с результатом
+        """
+        # 1. Отвечаем на callback (обязательно для inline-кнопок)
+        await self._answer_callback(
+            event_id=event.callback_event_id or "",
+            user_id=event.user_id,
+            peer_id=event.peer_id,
+        )
 
-        # Команды продавца
-        dispatcher.register_command("open_shift", handle_open_shift)
-        dispatcher.register_command("close_shift", handle_close_shift)
-        dispatcher.register_command("my_shift", handle_my_shift)
-        dispatcher.register_command("my_shifts", handle_my_shifts)
-        dispatcher.register_command("my_point", handle_my_point)
-        dispatcher.register_command("cancel", handle_cancel)
+        # 2. Маршрутизация
+        from .handlers.navigation import route_callback
 
-        # Команды супервайзера
-        dispatcher.register_command("my_points", handle_my_points)
-        dispatcher.register_command("shifts", handle_supervisor_shifts)
-        dispatcher.register_command("active_shifts", handle_active_shifts)
+        result = await route_callback(event)
 
-        # Команды администратора
-        dispatcher.register_command("add_city", handle_add_city)
-        dispatcher.register_command("cities", handle_cities)
-        dispatcher.register_command("add_point", handle_add_point)
-        dispatcher.register_command("set_role", handle_set_role)
-        dispatcher.register_command("user_info", handle_user_info)
-        dispatcher.register_command("assign_point", handle_assign_point)
-        dispatcher.register_command("assign_city", handle_assign_city)
+        if result is None:
+            logger.warning("No handler for callback: %s", event.payload)
+            return
 
-        # Help — обрабатываем роль-зависимую справку
-        # В handle_help мы будем проверять роль динамически
+        text, keyboard = result
 
-        logger.info("Handlers registered")
+        # 3. Пытаемся отредактировать последнее сообщение, если возможно
+        session = session_manager.get_session(event.user_id)
+
+        if session.last_message_id and session.last_peer_id == event.peer_id:
+            edited = await self._edit_message(
+                peer_id=event.peer_id,
+                message_id=session.last_message_id,
+                message=text,
+                keyboard=keyboard,
+            )
+            if edited:
+                return
+
+        # Если не получилось отредактировать — отправляем новое
+        msg_id = await self._send_message(event.peer_id, text, keyboard)
+        if msg_id:
+            session_manager.update_last_message(event.user_id, msg_id, event.peer_id)
 
     async def start(self):
-        """Запуск: инициализация БД, регистрация, LongPoll."""
         logger.info("Starting VK Bot...")
-
-        # 1. Инициализация БД
-        logger.info("Initializing database...")
         await init_db()
         await setup_rls()
-
-        # 2. Регистрация обработчиков
         self._register_handlers()
 
-        self._session = aiohttp.ClientSession()
+        # Запуск планировщика МойСклад (ежедневный сбор в 2:00)
+        self._scheduler = create_scheduler()
+        self._scheduler.start()
+        logger.info("Планировщик МойСклад запущен (ежедневно в 02:00)")
 
+        self._session = aiohttp.ClientSession()
         try:
             await self._init_longpoll()
             self._running = True
             logger.info("Bot started. Listening for events...")
-
             while self._running:
                 try:
                     updates = await self._poll_events()
@@ -210,16 +382,57 @@ class VKBotClient:
                         if event is None:
                             continue
 
-                        # Автоматическая регистрация нового пользователя
-                        await get_or_create_user(
-                            vk_id=event.user_id,
-                            username=f"user_{event.user_id}",
-                        )
+                        if event.is_callback:
+                            # Обработка inline-кнопки
+                            await self._process_callback(event)
+                        else:
+                            # Обработка обычного текстового сообщения
+                            await get_or_create_user(
+                                vk_id=event.user_id,
+                                username=f"user_{event.user_id}",
+                            )
 
-                        response = await dispatcher.dispatch(event)
-                        if response:
-                            await self._send_message(event.peer_id, response)
+                            # Режим чата с супервайзером: если активен — перенаправляем сообщение
+                            chat_target = session_manager.get_chat_target(event.user_id)
+                            if chat_target:
+                                await self._send_message(
+                                    peer_id=chat_target,
+                                    message=f"📩 **От продавца (ID {event.user_id}):**\n\n{event.text}",
+                                )
+                                await self._send_message(
+                                    peer_id=event.peer_id,
+                                    message="✅ Сообщение отправлено супервайзеру.",
+                                )
+                                continue
 
+                            response = await dispatcher.dispatch(event)
+                            if response:
+                                if isinstance(response, tuple) and len(response) == 2:
+                                    text, keyboard = response
+                                else:
+                                    text, keyboard = response, None
+
+                                # Убираем клавиатуру с предыдущего сообщения бота
+                                session = session_manager.get_session(event.user_id)
+                                if session.last_message_id and session.last_peer_id == event.peer_id:
+                                    await self._edit_message(
+                                        peer_id=event.peer_id,
+                                        message_id=session.last_message_id,
+                                        message=text,
+                                        keyboard=None,
+                                    )
+                                else:
+                                    # Если ID последнего сообщения неизвестен (например, после перезапуска бота),
+                                    # ищем последнее сообщение от бота в чате и убираем клавиатуру
+                                    await self._remove_keyboard_from_last_bot_message(
+                                        event.peer_id
+                                    )
+
+                                msg_id = await self._send_message(event.peer_id, text, keyboard)
+                                if msg_id:
+                                    session_manager.update_last_message(
+                                        event.user_id, msg_id, event.peer_id
+                                    )
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
@@ -229,27 +442,49 @@ class VKBotClient:
                         await self._init_longpoll()
                     except Exception as re:
                         logger.error("Reconnect failed: %s", re)
-
         finally:
             await self._session.close()
             await dispose_db()
             logger.info("Bot stopped.")
 
+    async def _remove_keyboard_from_last_bot_message(self, peer_id: int) -> None:
+        """Ищет последнее сообщение бота в чате и убирает клавиатуру."""
+        try:
+            history = await self._api_request(
+                "messages.getHistory", {"peer_id": peer_id, "count": 20}
+            )
+            if "error" in history:
+                return
+            items = history.get("response", {}).get("items", [])
+            # Ищем последнее исходящее сообщение от группы (бота)
+            for msg in items:
+                # from_id группы обычно отрицательный (например, -123456)
+                if str(msg.get("from_id")) == str(-config.VK_GROUP_ID) or msg.get("out") == 1:
+                    await self._edit_message(
+                        peer_id=peer_id,
+                        message_id=msg["id"],
+                        message=msg.get("text", ""),
+                        keyboard=None,
+                    )
+                    break
+        except Exception as e:
+            logger.error("Failed to remove keyboard from last bot message: %s", e)
+
     async def stop(self):
         self._running = False
+        if hasattr(self, '_scheduler') and self._scheduler and self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
+            logger.info("Планировщик МойСклад остановлен")
 
 
 async def main():
     bot = VKBotClient()
-
     if not config.VK_GROUP_TOKEN:
         logger.error("VK_GROUP_TOKEN not set!")
-        logger.info("Usage: set VK_GROUP_TOKEN=your_token && python -m botapp.main")
         return
     if not config.VK_GROUP_ID:
         logger.error("VK_GROUP_ID not set!")
         return
-
     try:
         await bot.start()
     except KeyboardInterrupt:
@@ -258,4 +493,11 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if __package__ is None:
+        import subprocess, sys
+
+        sys.exit(
+            subprocess.run([sys.executable, "-m", "botapp.main"] + sys.argv[1:]).returncode
+        )
+    else:
+        asyncio.run(main())

@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, List
 from sqlalchemy import DateTime, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from botapp.database import Base
+from ..database import Base
 
 if TYPE_CHECKING:
-    from botapp.models.point import Point
+    from ..models.point import Point
 
 
 class City(Base):

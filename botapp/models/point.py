@@ -9,13 +9,14 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from botapp.database import Base
+from ..database import Base
 
 if TYPE_CHECKING:
-    from botapp.models.city import City
-    from botapp.models.user import User
-    from botapp.models.supervisor_assignment import SupervisorAssignment
-    from botapp.models.shift import SalesShift
+    from ..models.city import City
+    from ..models.user import User
+    from ..models.supervisor_assignment import SupervisorAssignment
+    from ..models.shift import SalesShift
+    from ..models.user_assignment import UserAssignment
 
 
 class Point(Base):
@@ -47,6 +48,9 @@ class Point(Base):
     city: Mapped["City"] = relationship(back_populates="points")
     assigned_user: Mapped[Optional["User"]] = relationship(
         back_populates="assigned_points", foreign_keys=[assigned_user_id]
+    )
+    point_assignments: Mapped[List["UserAssignment"]] = relationship(
+        back_populates="point", cascade="all, delete-orphan"
     )
     supervisor_assignments: Mapped[List["SupervisorAssignment"]] = relationship(
         back_populates="point"
