@@ -48,7 +48,10 @@ def parse_args() -> argparse.Namespace:
 
 async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000") -> int:
     """
-    Основная функция: запрос данных -> парсинг -> запись в БД.
+    Основная функция: ожидание SSE-события -> запрос данных -> парсинг -> запись в БД.
+
+    Подключается к SSE-стриму сервера, ждёт событие collection_completed,
+    выдерживает задержку 10 секунд и затем запрашивает свежие смены.
 
     Args:
         date_str: Дата в формате YYYY-MM-DD
@@ -59,10 +62,8 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
     """
     logger.info(f"Начинаем сбор данных за {date_str}")
 
-    # 1. HTTP клиент к серверу МойСклад
+    # 1. Проверяем, доступен ли сервер
     client = MoySkladClient(base_url=server_url)
-
-    # 2. Проверяем, доступен ли сервер
     try:
         status = client.get_status()
         logger.info(f"Сервер МойСклад доступен: {status.get('last_collection', 'N/A')}")
@@ -70,24 +71,27 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
         logger.error(f"Сервер МойСклад недоступен: {e}")
         return 0
 
-    # 3. Получаем смены за указанную дату
+    # 2. Слушаем SSE-события и ждём завершения сбора + задержка 10с
     try:
-        shifts_by_store = client.get_shifts(date=date_str)
-        logger.info(f"Получено {sum(len(v) for v in shifts_by_store.values())} смен "
-                     f"из {len(shifts_by_store)} точек за {date_str}")
+        from myskladapi.sse_listener import wait_for_collection_and_fetch
+        shifts_by_store = await wait_for_collection_and_fetch(server_url, date_str)
+        logger.info(
+            f"Получено {sum(len(v) for v in shifts_by_store.values())} смен "
+            f"из {len(shifts_by_store)} точек за {date_str}"
+        )
     except Exception as e:
-        logger.error(f"Ошибка получения смен: {e}")
+        logger.error(f"Ошибка получения смен через SSE: {e}")
         return 0
 
     if not shifts_by_store:
         logger.info(f"Нет данных за {date_str}")
         return 0
 
-    # 4. Получаем маппинг точек из БД
+    # 3. Получаем маппинг точек из БД
     store_to_point_id = get_store_to_point_id_sync()
     logger.info(f"Загружено {len(store_to_point_id)} точек из БД")
 
-    # 5. Парсим данные
+    # 4. Парсим данные
     parser = MoySkladParser()
     parsed_shifts = parser.parse_shifts_grouped(shifts_by_store, store_to_point_id)
     logger.info(f"Распарсено {len(parsed_shifts)} смен")
@@ -96,7 +100,7 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
         logger.warning("Нет смен для записи после парсинга")
         return 0
 
-    # 6. Записываем в БД
+    # 5. Записываем в БД
     from botapp.database import async_session_factory
     from myskladapi.db_writer import MoySkladDBWriter
 
