@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import config
 from ..database import async_session_factory
 from ..models.city import City
 from ..models.point import Point
@@ -201,6 +202,15 @@ async def get_all_users() -> List:
         return list(result.scalars().all())
 
 
+async def get_city_by_id(city_id: int) -> Optional[City]:
+    """Возвращает город по его ID."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(City).where(City.id == city_id)
+        )
+        return result.scalar_one_or_none()
+
+
 async def get_point_by_id(point_id: int) -> Optional[Point]:
     """Возвращает точку по её ID."""
     async with async_session_factory() as session:
@@ -208,3 +218,85 @@ async def get_point_by_id(point_id: int) -> Optional[Point]:
             select(Point).where(Point.id == point_id)
         )
         return result.scalar_one_or_none()
+
+
+# --- Управление привязками супервайзеров ---
+
+async def remove_supervisor_from_point(supervisor_id: int, point_id: int) -> Tuple[bool, str]:
+    """Удаляет привязку супервайзера к точке."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(SupervisorAssignment).where(
+                SupervisorAssignment.supervisor_id == supervisor_id,
+                SupervisorAssignment.point_id == point_id,
+            )
+        )
+        assignment = result.scalar_one_or_none()
+        if not assignment:
+            return False, "❌ Привязка не найдена."
+        await session.delete(assignment)
+        await session.commit()
+        return True, f"✅ Супервайзер (ID: {supervisor_id}) откреплён от точки (ID: {point_id})."
+
+
+async def remove_supervisor_from_city(supervisor_id: int, city_id: int) -> Tuple[bool, str]:
+    """Удаляет все привязки супервайзера к точкам города."""
+    async with async_session_factory() as session:
+        points = await get_points_by_city(city_id)
+        if not points:
+            return False, f"❌ В городе (ID: {city_id}) нет активных точек."
+        point_ids = [p.id for p in points]
+        result = await session.execute(
+            select(SupervisorAssignment).where(
+                SupervisorAssignment.supervisor_id == supervisor_id,
+                SupervisorAssignment.point_id.in_(point_ids),
+            )
+        )
+        assignments = list(result.scalars().all())
+        if not assignments:
+            return False, "❌ У супервайзера нет привязок к точкам этого города."
+        for a in assignments:
+            await session.delete(a)
+        await session.commit()
+        return True, f"✅ Супервайзер откреплён от {len(assignments)} точек в городе (ID: {city_id})."
+
+
+async def get_all_supervisors() -> List[User]:
+    """Возвращает всех супервайзеров."""
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(User)
+            .where(User.role == config.ROLE_SUPERVISOR)
+            .order_by(User.username)
+        )
+        return list(result.scalars().all())
+
+
+async def get_supervisor_assignments(supervisor_id: int) -> List:
+    """
+    Возвращает список (Point, City) для всех точек, назначенных супервайзеру.
+    """
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(Point, City)
+            .join(SupervisorAssignment, SupervisorAssignment.point_id == Point.id)
+            .join(City, City.id == Point.city_id)
+            .where(
+                SupervisorAssignment.supervisor_id == supervisor_id,
+                Point.is_active == True,
+            )
+            .order_by(City.name, Point.name)
+        )
+        return list(result.all())
+
+
+async def get_all_assignments_grouped() -> List:
+    """
+    Возвращает всех супервайзеров с их точками, сгруппированно.
+    """
+    supervisors = await get_all_supervisors()
+    result = []
+    for sup in supervisors:
+        points = await get_supervisor_assignments(sup.id)
+        result.append((sup, points))
+    return result

@@ -12,6 +12,7 @@ from typing import Callable, Awaitable, Dict, Any, Optional, Union, Tuple
 
 from .config import config
 from .utils import extract_command, is_idempotent_key
+from .rate_limiter import rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,20 @@ class Dispatcher:
         if idem_key in self._processed_events:
             logger.debug("Duplicate event skipped: %d", event.event_id)
             return None
+
+        # 1.5. Проверка rate limit (защита от DDoS)
+        # Применяется только к неактивным пользователям (awaiting approval)
+        # Активные пользователи не ограничиваются по сообщениям
+        from .auth import get_user_by_vk_id
+        user_obj = await get_user_by_vk_id(event.user_id)
+        if user_obj is not None and not user_obj.is_active:
+            if not rate_limiter.check_rate_limit(event.user_id):
+                ban_remaining = rate_limiter.get_ban_remaining(event.user_id)
+                if ban_remaining > 0:
+                    logger.warning("User %d banned (rate limit), %ds remaining", event.user_id, ban_remaining)
+                    return f"⚠️ Вы заблокированы за превышение лимита запросов. Подождите {ban_remaining} сек."
+                logger.warning("User %d rate limited", event.user_id)
+                return "⚠️ Слишком много запросов. Подождите немного и попробуйте снова."
 
         # 2. Постановка в очередь (backpressure)
         try:

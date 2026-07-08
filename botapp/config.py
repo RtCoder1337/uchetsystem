@@ -39,6 +39,11 @@ class Config:
         )
     )
 
+    # Redis (кэширование ролей для RBAC)
+    REDIS_URL: str = field(
+        default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    )
+
     # MoySklad credentials (опционально)
     MYSKLAD_LOGIN: str = field(
         default_factory=lambda: os.getenv("MYSKLAD_LOGIN", "")
@@ -58,10 +63,10 @@ class Config:
     # Команды
     COMMAND_PREFIX: str = "/"
 
-    # Админы
-    ALLOWED_ADMINS: List[int] = field(
+    # Админы (VK ID может быть числом или строкой — короткой ссылкой)
+    ALLOWED_ADMINS: List[str] = field(
         default_factory=lambda: [
-            int(x) for x in os.getenv("VK_ADMINS", "").split(",") if x
+            x.strip() for x in os.getenv("VK_ADMINS", "").split(",") if x.strip()
         ]
     )
 
@@ -79,6 +84,15 @@ class Config:
         default_factory=lambda: os.getenv("UPLOAD_DIR", "./uploads")
     )
     MAX_FILE_SIZE_MB: int = 10
+
+    # Rate Limiting (защита от DDoS)
+    RATE_LIMIT_PER_USER: int = 10  # макс. сообщений от одного пользователя
+    RATE_LIMIT_USER_WINDOW: int = 60  # окно для per-user лимита (сек)
+    RATE_LIMIT_GLOBAL: int = 100  # макс. сообщений глобально
+    RATE_LIMIT_GLOBAL_WINDOW: int = 10  # окно для global лимита (сек)
+    RATE_LIMIT_BAN_DURATION: int = 300  # длительность бана (сек)
+    RATE_LIMIT_APPLY_PER_USER: int = 3  # макс. попыток подачи заявки
+    RATE_LIMIT_APPLY_WINDOW: int = 60  # окно для лимита заявок (сек)
 
     # Логирование
     LOG_LEVEL: str = field(

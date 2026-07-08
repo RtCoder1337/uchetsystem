@@ -57,7 +57,81 @@ async def init_db():
     """Создаёт все таблицы в БД (первоначальная инициализация)."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        
+        # Миграция: меняем тип vk_id с Integer на VARCHAR(50) если нужно
+        await _migrate_vk_id_to_string(conn)
+        
+        # Создаём триггер для NOTIFY при изменении ролей пользователей
+        await _create_user_role_trigger(conn)
+        
     logger.info("Database tables created successfully")
+
+
+async def _create_user_role_trigger(conn) -> None:
+    """
+    Создаёт триггер на таблице users для отправки NOTIFY при INSERT/UPDATE/DELETE.
+    Это позволяет боту актуализировать Redis-кэш при любых изменениях в БД
+    (включая прямые SQL-запросы, не только через бота).
+    """
+    # Функция триггера
+    await conn.execute(text("""
+        CREATE OR REPLACE FUNCTION notify_user_role_change() RETURNS trigger AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                PERFORM pg_notify('user_role_changes', 
+                    json_build_object('action', 'delete', 'vk_id', OLD.vk_id)::text);
+                RETURN OLD;
+            ELSIF TG_OP = 'UPDATE' AND (OLD.role IS DISTINCT FROM NEW.role OR OLD.vk_id IS DISTINCT FROM NEW.vk_id) THEN
+                -- Если изменился vk_id — удаляем старый ключ
+                IF OLD.vk_id IS DISTINCT FROM NEW.vk_id THEN
+                    PERFORM pg_notify('user_role_changes', 
+                        json_build_object('action', 'delete', 'vk_id', OLD.vk_id)::text);
+                END IF;
+                -- Записываем новый
+                PERFORM pg_notify('user_role_changes', 
+                    json_build_object('action', 'update', 'vk_id', NEW.vk_id, 'role', NEW.role)::text);
+                RETURN NEW;
+            ELSIF TG_OP = 'INSERT' THEN
+                PERFORM pg_notify('user_role_changes', 
+                    json_build_object('action', 'insert', 'vk_id', NEW.vk_id, 'role', NEW.role)::text);
+                RETURN NEW;
+            END IF;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+    """))
+    
+    # Триггер (пересоздаём, если существует)
+    await conn.execute(text("DROP TRIGGER IF EXISTS users_role_change_trigger ON users;"))
+    await conn.execute(text("""
+        CREATE TRIGGER users_role_change_trigger
+        AFTER INSERT OR UPDATE OR DELETE ON users
+        FOR EACH ROW EXECUTE FUNCTION notify_user_role_change();
+    """))
+    
+    logger.info("User role change trigger created (LISTEN/NOTIFY)")
+
+
+async def _migrate_vk_id_to_string(conn) -> None:
+    """
+    Миграция колонки users.vk_id с Integer на VARCHAR(50).
+    VK ID может быть числом или строкой (короткая ссылка).
+    """
+    from sqlalchemy import text
+    
+    # Проверяем текущий тип колонки
+    result = await conn.execute(text(
+        "SELECT data_type FROM information_schema.columns "
+        "WHERE table_name = 'users' AND column_name = 'vk_id'"
+    ))
+    row = result.fetchone()
+    
+    if row and row[0] == 'integer':
+        logger.info("Migrating users.vk_id from integer to varchar(50)...")
+        await conn.execute(text(
+            "ALTER TABLE users ALTER COLUMN vk_id TYPE VARCHAR(50) USING vk_id::VARCHAR"
+        ))
+        logger.info("Migration completed: users.vk_id is now VARCHAR(50)")
 
 
 async def dispose_db():

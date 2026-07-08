@@ -27,9 +27,10 @@ if __name__ == "__main__" and __package__ is None:
 from .config import config
 from .dispatcher import Event, dispatcher
 from .database import init_db, setup_rls, dispose_db
-from .auth import get_or_create_user
+from .auth import get_user_by_vk_id, get_pending_user, activate_user, preload_all_roles_to_redis
 from .command_registry import COMMANDS
 from .session import session_manager
+from .rate_limiter import rate_limiter
 from myskladapi.scheduler import create_scheduler
 
 # Импортируем все обработчики через пакет, чтобы декораторы выполнились
@@ -133,15 +134,39 @@ class VKBotClient:
         if keyboard is None:
             params["keyboard"] = "{}"
         else:
-            params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+            # Validate keyboard before sending
+            kb_json = json.dumps(keyboard, ensure_ascii=False)
+            params["keyboard"] = kb_json
+            
+            # Detailed validation logging
+            row_count = len(keyboard.get("buttons", []))
+            logger.debug(f"Sending message with keyboard: {row_count} rows, {len(kb_json)} bytes")
+            
+            # Check for potential issues
+            max_buttons_in_row = max((len(row) for row in keyboard.get("buttons", [])), default=0)
+            if max_buttons_in_row > 10:
+                logger.error(f"VALIDATION ERROR: Row has {max_buttons_in_row} buttons (max: 10)")
+            if len(kb_json) > 40000:
+                logger.error(f"VALIDATION ERROR: Keyboard too large: {len(kb_json)} bytes (max: 40000)")
+            
+            # If keyboard is invalid, send without it to prevent complete failure
+            if row_count > 10 or max_buttons_in_row > 10 or len(kb_json) > 40000:
+                logger.warning("Sending message without keyboard due to validation errors")
+                params["keyboard"] = "{}"
+        
         if attachment:
             params["attachment"] = attachment
 
         data = await self._api_request("messages.send", params)
         if "error" in data:
+            error_msg = data["error"].get("error_msg", "")
             logger.error(
-                "Failed to send to %d: %s", peer_id, data["error"].get("error_msg", "")
+                "Failed to send to %d: %s", peer_id, error_msg
             )
+            if keyboard:
+                row_count = len(keyboard.get("buttons", []))
+                logger.error(f"Keyboard had {row_count} rows when error occurred")
+                logger.error(f"Keyboard JSON: {json.dumps(keyboard, ensure_ascii=False)[:1000]}")
             return None
         return data.get("response")
 
@@ -161,15 +186,38 @@ class VKBotClient:
         if keyboard is None:
             params["keyboard"] = "{}"
         else:
-            params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
+            # Validate keyboard before sending
+            kb_json = json.dumps(keyboard, ensure_ascii=False)
+            params["keyboard"] = kb_json
+            
+            # Detailed validation logging
+            row_count = len(keyboard.get("buttons", []))
+            logger.debug(f"Editing message with keyboard: {row_count} rows, {len(kb_json)} bytes")
+            
+            # Check for potential issues
+            max_buttons_in_row = max((len(row) for row in keyboard.get("buttons", [])), default=0)
+            if max_buttons_in_row > 10:
+                logger.error(f"VALIDATION ERROR: Row has {max_buttons_in_row} buttons (max: 10)")
+            if len(kb_json) > 40000:
+                logger.error(f"VALIDATION ERROR: Keyboard too large: {len(kb_json)} bytes (max: 40000)")
+            
+            # If keyboard is invalid, send without it to prevent complete failure
+            if row_count > 10 or max_buttons_in_row > 10 or len(kb_json) > 40000:
+                logger.warning("Removing keyboard from edit due to validation errors")
+                params["keyboard"] = "{}"
 
         data = await self._api_request("messages.edit", params)
         if "error" in data:
+            error_msg = data["error"].get("error_msg", "")
+            error_code = data["error"].get("error_code", -1)
             logger.error(
-                "Failed to edit message %d: %s",
-                message_id,
-                data["error"].get("error_msg", ""),
+                "Failed to edit message %d: [code=%d] %s",
+                message_id, error_code, error_msg,
             )
+            if keyboard:
+                row_count = len(keyboard.get("buttons", []))
+                logger.error(f"Keyboard had {row_count} rows when error occurred")
+                logger.error(f"Keyboard JSON: {json.dumps(keyboard, ensure_ascii=False)[:1000]}")
             return False
         return True
 
@@ -315,6 +363,81 @@ class VKBotClient:
         dispatcher.register_default_handler(messages.handle_default_text)
         logger.info(f"Registered {len(COMMANDS)} commands")
 
+    async def _approve_join_request(self, user_id: int) -> bool:
+        """
+        Одобряет заявку на вступление в закрытое сообщество через VK API.
+        Использует метод groups.approveRequest.
+        
+        Документация: https://dev.vk.com/ru/method/groups.approveRequest
+        """
+        params: Dict[str, Any] = {
+            "group_id": config.VK_GROUP_ID,
+            "user_id": user_id,
+        }
+        data = await self._api_request("groups.approveRequest", params)
+        if "error" in data:
+            error_msg = data["error"].get("error_msg", "")
+            logger.error("Failed to approve join request for user %d: %s", user_id, error_msg)
+            return False
+        logger.info("Join request approved for user %d", user_id)
+        return True
+
+    async def _handle_group_join(self, update: dict) -> None:
+        """
+        Обрабатывает событие group_join (заявка на вступление в сообщество).
+        
+        Логика:
+        1. Проверяем rate limit (DDoS защита)
+        2. Ищем пользователя в БД с is_active=False
+        3. Если найден — одобряем заявку в VK + активируем в БД
+        4. Если не найден — игнорируем (не одобряем)
+        """
+        obj = update.get("object", {})
+        user_id = obj.get("user_id", 0)
+        join_type = obj.get("join_type", "")
+        
+        logger.info("group_join event: user_id=%d, join_type=%s", user_id, join_type)
+        
+        if not user_id:
+            return
+        
+        # Проверка rate limit (DDoS защита)
+        if not rate_limiter.check_apply_limit(user_id):
+            logger.warning("Apply rate limit exceeded for user %d, ignoring join request", user_id)
+            return
+        
+        # Ищем пользователя в БД со статусом is_active=False
+        pending_user = await get_pending_user(user_id)
+        if not pending_user:
+            logger.info("No pending user found for vk_id=%d, ignoring join request", user_id)
+            return
+        
+        # Одобряем заявку в VK
+        approved = await self._approve_join_request(user_id)
+        if not approved:
+            logger.error("Failed to approve VK join request for user %d", user_id)
+            return
+        
+        # Активируем пользователя в БД
+        success, message = await activate_user(user_id)
+        if success:
+            logger.info("User %d activated after join request approval", user_id)
+            # Отправляем приветственное сообщение с inline-кнопкой "Начать"
+            from .vk_keyboard import VKKeyboard
+            kb = VKKeyboard()
+            kb.add_callback_button("🚀 Начать", {"cmd": "main_menu"}, color="positive")
+            await self._send_message(
+                peer_id=user_id,
+                message=(
+                    "✅ **Заявка одобрена!**\n\n"
+                    "Добро пожаловать в систему учёта смен!\n"
+                    "Нажмите кнопку ниже для начала работы."
+                ),
+                keyboard=kb.get_keyboard(),
+            )
+        else:
+            logger.error("Failed to activate user %d after VK approval: %s", user_id, message)
+
     async def _process_callback(self, event: Event) -> None:
         """
         Обрабатывает callback-событие от inline-кнопки.
@@ -362,6 +485,15 @@ class VKBotClient:
         logger.info("Starting VK Bot...")
         await init_db()
         await setup_rls()
+        
+        # Загружаем роли всех существующих пользователей в Redis
+        loaded = await preload_all_roles_to_redis()
+        logger.info("Loaded %d user roles into Redis cache", loaded)
+        
+        # Запускаем слушатель LISTEN/NOTIFY для синхронизации Redis при изменениях в БД
+        from .db_listener import listen_user_role_changes
+        self._listener_task = asyncio.create_task(listen_user_role_changes())
+        
         self._register_handlers()
 
         # Запуск планировщика МойСклад (ежедневный сбор в 2:00)
@@ -378,6 +510,11 @@ class VKBotClient:
                 try:
                     updates = await self._poll_events()
                     for update in updates:
+                        # Обработка события group_join (заявка на вступление в сообщество)
+                        if isinstance(update, dict) and update.get("type") == "group_join":
+                            await self._handle_group_join(update)
+                            continue
+
                         event = self._parse_event(update)
                         if event is None:
                             continue
@@ -387,18 +524,33 @@ class VKBotClient:
                             await self._process_callback(event)
                         else:
                             # Обработка обычного текстового сообщения
-                            await get_or_create_user(
-                                vk_id=event.user_id,
-                                username=f"user_{event.user_id}",
-                            )
+                            # Проверяем существование пользователя (без авто-создания)
+                            user = await get_user_by_vk_id(event.user_id)
+                            if not user:
+                                # Пользователь не зарегистрирован — не обрабатываем
+                                await self._send_message(
+                                    peer_id=event.peer_id,
+                                    message=(
+                                        "👋 Добро пожаловать!\n\n"
+                                        "❌ Вы не зарегистрированы в системе.\n"
+                                        "Обратитесь к супервайзеру или администратору для добавления."
+                                    ),
+                                )
+                                continue
 
                             # Режим чата с супервайзером: если активен — перенаправляем сообщение
                             chat_target = session_manager.get_chat_target(event.user_id)
                             if chat_target:
-                                await self._send_message(
-                                    peer_id=chat_target,
-                                    message=f"📩 **От продавца (ID {event.user_id}):**\n\n{event.text}",
-                                )
+                                try:
+                                    chat_peer_id = int(chat_target)
+                                except (ValueError, TypeError):
+                                    logger.error("Invalid chat_target vk_id: %s", chat_target)
+                                    chat_peer_id = None
+                                if chat_peer_id:
+                                    await self._send_message(
+                                        peer_id=chat_peer_id,
+                                        message=f"📩 **От продавца (ID {event.user_id}):**\n\n{event.text}",
+                                    )
                                 await self._send_message(
                                     peer_id=event.peer_id,
                                     message="✅ Сообщение отправлено супервайзеру.",
@@ -443,8 +595,18 @@ class VKBotClient:
                     except Exception as re:
                         logger.error("Reconnect failed: %s", re)
         finally:
+            # Останавливаем слушатель LISTEN/NOTIFY
+            if hasattr(self, '_listener_task') and self._listener_task:
+                self._listener_task.cancel()
+                try:
+                    await self._listener_task
+                except asyncio.CancelledError:
+                    pass
+            
             await self._session.close()
             await dispose_db()
+            from .redis_client import close_redis
+            await close_redis()
             logger.info("Bot stopped.")
 
     async def _remove_keyboard_from_last_bot_message(self, peer_id: int) -> None:

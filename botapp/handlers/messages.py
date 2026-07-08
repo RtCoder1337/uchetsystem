@@ -131,10 +131,12 @@ async def handle_default_text(event: Event) -> Union[str, Tuple[str, Optional[di
         action = session.text_input_action
         if action == "admin_add_user_vk_id":
             vk_id_str = text.strip()
-            if not vk_id_str.isdigit():
-                return "❌ VK ID должен быть числом. Попробуйте ещё раз:", None
-            vk_id = int(vk_id_str)
-            session.pending_add_user_data["vk_id"] = vk_id
+            if not vk_id_str:
+                from ..vk_keyboard import VKKeyboard
+                kb = VKKeyboard()
+                kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
+                return "❌ VK ID не может быть пустым. Попробуйте ещё раз:", kb.get_keyboard()
+            session.pending_add_user_data["vk_id"] = vk_id_str
             session_manager.set_awaiting_text(event.user_id, "")
             from ..vk_keyboard import VKKeyboard
             kb = VKKeyboard()
@@ -143,25 +145,34 @@ async def handle_default_text(event: Event) -> Union[str, Tuple[str, Optional[di
             kb.add_callback_button("🛒 Продавец", {"cmd": "admin_add_user_create", "role": config.ROLE_SELLER}, color="primary")
             kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
             return (
-                f"👤 **Добавление пользователя (VK ID: {vk_id})**\n\nВыберите роль:",
+                f"👤 **Добавление пользователя (VK ID: {vk_id_str})**\n\nВыберите роль:",
                 kb.get_keyboard()
             )
         elif action == "supervisor_add_seller_vk_id":
             vk_id_str = text.strip()
-            if not vk_id_str.isdigit():
-                return "❌ VK ID должен быть числом. Попробуйте ещё раз:", None
-            vk_id = int(vk_id_str)
-            from ..auth import get_or_create_user
-            user = await get_or_create_user(vk_id=vk_id, username=f"user_{vk_id}", role=config.ROLE_SELLER)
+            if not vk_id_str:
+                from ..vk_keyboard import VKKeyboard
+                kb = VKKeyboard()
+                kb.add_back_button({"cmd": "supervisor_main"})
+                return "❌ VK ID не может быть пустым. Попробуйте ещё раз:", kb.get_keyboard()
+            from ..auth import create_pending_user
+            success, message, user = await create_pending_user(
+                vk_id=vk_id_str,
+                role=config.ROLE_SELLER,
+                username=f"user_{vk_id_str}",
+            )
             session_manager.set_awaiting_text(event.user_id, None)
             session.pending_add_user_data = {}
             session.clear_navigation()
             from ..handlers.navigation import build_seller_main_menu
             kb = build_seller_main_menu(False)
-            return (
-                f"✅ Продавец создан!\n\nVK ID: {vk_id}\nРоль: 🛒 Продавец\nUsername: {user.username}",
-                kb.get_keyboard()
-            )
+            if success:
+                return (
+                    f"✅ Продавец добавлен!\n\nVK ID: {vk_id_str}\nРоль: 🛒 Продавец\nСтатус: ⏳ Ожидает заявку\n\n"
+                    f"Пользователь должен подать заявку в сообществе — бот автоматически её одобрит.",
+                    kb.get_keyboard()
+                )
+            return message, kb.get_keyboard()
         elif action == "close_shift_balance":
             try:
                 balance = float(text.strip().replace(",", "."))

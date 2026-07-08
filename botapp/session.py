@@ -37,7 +37,7 @@ class SessionState:
     text_input_action: Optional[str] = None
 
     # Режим чата: ID пользователя (супервайзера), которому отправляются сообщения
-    chat_with_user_id: Optional[int] = None
+    chat_with_user_id: Optional[str] = None
 
     # Режим добавления пользователя: данные для создания
     pending_add_user_data: Dict[str, Any] = field(default_factory=dict)
@@ -139,12 +139,17 @@ class SessionManager:
     def set_awaiting_text(
         self,
         user_id: int,
-        action: str
+        action: Optional[str]
     ) -> None:
-        """Устанавливает режим ожидания текстового ввода."""
+        """Устанавливает режим ожидания текстового ввода.
+        Если action is None — сбрасывает режим ожидания."""
         session = self.get_session(user_id)
-        session.awaiting_text_input = True
-        session.text_input_action = action
+        if action is None:
+            session.awaiting_text_input = False
+            session.text_input_action = None
+        else:
+            session.awaiting_text_input = True
+            session.text_input_action = action
 
     def update_last_message(
         self,
@@ -157,7 +162,7 @@ class SessionManager:
         session.last_message_id = message_id
         session.last_peer_id = peer_id
 
-    def start_chat(self, user_id: int, target_user_id: int) -> None:
+    def start_chat(self, user_id: int, target_user_id: str) -> None:
         """Начинает режим чата с пользователем."""
         session = self.get_session(user_id)
         session.chat_with_user_id = target_user_id
@@ -167,7 +172,7 @@ class SessionManager:
         session = self.get_session(user_id)
         session.chat_with_user_id = None
 
-    def get_chat_target(self, user_id: int) -> Optional[int]:
+    def get_chat_target(self, user_id: int) -> Optional[str]:
         """Возвращает ID пользователя, с которым идёт чат."""
         session = self.get_session(user_id)
         return session.chat_with_user_id

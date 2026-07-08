@@ -6,11 +6,16 @@
 """
 
 import json
+import logging
 from typing import List, Optional, Dict, Any, Callable, Tuple
 
-# VK API limit: max 10 rows for inline keyboards
-MAX_KEYBOARD_ROWS = 10
-ITEMS_PER_PAGE = 9  # 9 items + 1 nav row = 10 rows max
+logger = logging.getLogger(__name__)
+
+# VK API limit: using 5 rows max to be extremely safe
+# Formula: items(2) + pagination(1) + back(1) = 4 rows
+MAX_KEYBOARD_ROWS = 5
+# 1 item per page ensures we never exceed limits
+ITEMS_PER_PAGE = 1
 
 
 class VKKeyboard:
@@ -51,6 +56,13 @@ class VKKeyboard:
         :param payload: словарь с данными (будет сериализован в JSON)
         :param color: цвет (primary, secondary, negative, positive)
         """
+        # Safety check: prevent exceeding VK's 10-row limit
+        if len(self.buttons) >= MAX_KEYBOARD_ROWS:
+            logger.warning(
+                f"Keyboard row limit ({MAX_KEYBOARD_ROWS}) reached, skipping button: {text}"
+            )
+            return
+        
         self.buttons.append([
             {
                 "action": {
@@ -70,6 +82,22 @@ class VKKeyboard:
         Добавляет ряд inline-кнопок.
         :param buttons_data: список словарей вида [{"text": "...", "payload": {...}, "color": "..."}, ...]
         """
+        # VK API limit: max 10 buttons per row
+        max_buttons_per_row = 10
+        
+        if len(buttons_data) > max_buttons_per_row:
+            logger.warning(
+                f"Row has {len(buttons_data)} buttons, max is {max_buttons_per_row}. Truncating."
+            )
+            buttons_data = buttons_data[:max_buttons_per_row]
+        
+        # Safety check: prevent exceeding total row limit
+        if len(self.buttons) >= MAX_KEYBOARD_ROWS:
+            logger.warning(
+                f"Keyboard row limit ({MAX_KEYBOARD_ROWS}) reached, skipping row with {len(buttons_data)} buttons"
+            )
+            return
+        
         row = []
         for btn in buttons_data:
             row.append({
@@ -151,11 +179,18 @@ class VKKeyboard:
     ) -> None:
         """
         Добавляет строку навигации по страницам: «◀ 1/5 ▶».
-        :param base_payload: базовый payload для кнопок (без cmd и page)
+        :param base_payload: базовый payload для кнопок пагинации (без cmd и page)
         :param current_page: текущая страница (0-based)
         :param total_pages: всего страниц
         :param page_param: имя параметра страницы в payload
         """
+        # Safety check: prevent exceeding total row limit
+        if len(self.buttons) >= MAX_KEYBOARD_ROWS:
+            logger.warning(
+                f"Keyboard row limit ({MAX_KEYBOARD_ROWS}) reached, skipping pagination row"
+            )
+            return
+        
         row = []
         # Кнопка «◀ Назад»
         if current_page > 0:
@@ -209,6 +244,36 @@ class VKKeyboard:
     def to_json(self) -> str:
         """Возвращает JSON-строку для VK API (для отладки)."""
         return json.dumps(self.get_keyboard(), ensure_ascii=False)
+    
+    def validate(self) -> List[str]:
+        """
+        Validates keyboard against VK API limits.
+        Returns list of errors found.
+        """
+        errors = []
+        
+        # Check row count
+        if len(self.buttons) > MAX_KEYBOARD_ROWS:
+            errors.append(f"Too many rows: {len(self.buttons)} (max: {MAX_KEYBOARD_ROWS})")
+        
+        # Check buttons per row
+        for i, row in enumerate(self.buttons):
+            if len(row) > 10:
+                errors.append(f"Row {i} has {len(row)} buttons (max: 10)")
+        
+        # Check total size
+        json_str = self.to_json()
+        if len(json_str) > 40000:  # 40KB limit
+            errors.append(f"Keyboard too large: {len(json_str)} bytes (max: 40000)")
+        
+        # Check individual payload sizes
+        for i, row in enumerate(self.buttons):
+            for j, btn in enumerate(row):
+                payload = btn.get("action", {}).get("payload", "")
+                if len(payload) > 1000:  # Reasonable limit per button
+                    errors.append(f"Button [{i}][{j}] payload too large: {len(payload)} chars")
+        
+        return errors
 
 
 # =====================================================================

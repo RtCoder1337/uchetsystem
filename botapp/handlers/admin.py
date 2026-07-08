@@ -74,10 +74,7 @@ async def handle_set_role(event: Event, args: str) -> str:
             "❌ Использование: /set_role <vk_id> <admin|supervisor|seller>\n\n"
             "Пример: /set_role 123456789 supervisor"
         )
-    try:
-        vk_id = int(parts[0])
-    except ValueError:
-        return "❌ VK ID должен быть числом."
+    vk_id = parts[0].strip()
     new_role = parts[1].lower().strip()
     valid_roles = [config.ROLE_ADMIN, config.ROLE_SUPERVISOR, config.ROLE_SELLER]
     if new_role not in valid_roles:
@@ -93,10 +90,7 @@ async def handle_user_info(event: Event, args: str) -> str:
     """Показывает информацию о пользователе."""
     if not args:
         return "❌ Использование: /user_info <vk_id>"
-    try:
-        vk_id = int(args.strip())
-    except ValueError:
-        return "❌ VK ID должен быть числом."
+    vk_id = args.strip()
     user = await get_user_by_vk_id(vk_id)
     if not user:
         return f"❌ Пользователь с VK ID {vk_id} не найден."
@@ -124,11 +118,11 @@ async def handle_assign_point(event: Event, args: str) -> str:
     parts = args.strip().split()
     if len(parts) < 2:
         return "❌ Использование: /assign_point <supervisor_vk_id> <point_id>"
+    supervisor_vk_id = parts[0].strip()
     try:
-        supervisor_vk_id = int(parts[0])
         point_id = int(parts[1])
     except ValueError:
-        return "❌ supervisor_vk_id и point_id должны быть числами."
+        return "❌ point_id должен быть числом."
     user = await get_user_by_vk_id(supervisor_vk_id)
     if not user:
         return f"❌ Пользователь с VK ID {supervisor_vk_id} не найден."
@@ -144,11 +138,11 @@ async def handle_assign_city(event: Event, args: str) -> str:
     parts = args.strip().split()
     if len(parts) < 2:
         return "❌ Использование: /assign_city <supervisor_vk_id> <city_id>"
+    supervisor_vk_id = parts[0].strip()
     try:
-        supervisor_vk_id = int(parts[0])
         city_id = int(parts[1])
     except ValueError:
-        return "❌ supervisor_vk_id и city_id должны быть числами."
+        return "❌ city_id должен быть числом."
     user = await get_user_by_vk_id(supervisor_vk_id)
     if not user:
         return f"❌ Пользователь с VK ID {supervisor_vk_id} не найден."
@@ -164,11 +158,11 @@ async def handle_assign_user_to_point(event: Event, args: str) -> str:
     parts = args.strip().split()
     if len(parts) < 2:
         return "❌ Использование: /assign_user_to_point <user_vk_id> <point_id>"
+    user_vk_id = parts[0].strip()
     try:
-        user_vk_id = int(parts[0])
         point_id = int(parts[1])
     except ValueError:
-        return "❌ user_vk_id и point_id должны быть числами."
+        return "❌ point_id должен быть числом."
     user = await get_user_by_vk_id(user_vk_id)
     if not user:
         return f"❌ Пользователь с VK ID {user_vk_id} не найден."

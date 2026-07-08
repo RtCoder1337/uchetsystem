@@ -10,3 +10,6 @@ asyncpg>=0.29,<1.0
 
 # Utilities
 python-dotenv>=1.0,<2.0
+
+# Redis (кэширование ролей для RBAC)
+redis>=8.0,<9.0

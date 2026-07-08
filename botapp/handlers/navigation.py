@@ -16,6 +16,15 @@ from ..services.point_service import (
     list_cities,
     get_supervisor_points,
     get_user_point,
+    get_all_supervisors,
+    get_all_assignments_grouped,
+    get_supervisor_assignments,
+    assign_supervisor_to_point,
+    assign_supervisor_to_city,
+    remove_supervisor_from_point,
+    remove_supervisor_from_city,
+    get_all_points,
+    get_point_by_id,
 )
 from ..services.shift_service import (
     get_shifts_for_supervisor,
@@ -28,6 +37,49 @@ from ..services.shift_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# =====================================================================
+# RBAC: карта команд по ролям (ключи = значения ролей в БД)
+# =====================================================================
+
+# Команды, доступные каждой роли
+ROLE_COMMANDS: Dict[str, set] = {
+    # config.ROLE_ADMIN = "admin"
+    "admin": {
+        "admin_users", "admin_points", "admin_assignments", "admin_reports",
+        "admin_add_user", "admin_add_user_create", "admin_list_users",
+        "admin_list_points", "admin_cities", "admin_set_role",
+        "admin_assign_city", "admin_assign_points", "admin_view_assignments",
+        "admin_remove_assignment", "admin_remove_city_assignments",
+        "report_points", "report_users", "report_shifts", "report_collect",
+        "point_detail", "user_detail",
+        "admin_add_user_choose_role",
+        "admin_assign_city_choose_supervisor", "admin_assign_city_confirm",
+        "admin_assign_point_choose_supervisor", "admin_assign_point_confirm",
+        "admin_delete_user", "admin_delete_user_confirm",
+        "admin_set_role_choose_user", "admin_set_role_choose_role",
+        "admin_set_role_confirm",
+    },
+    # config.ROLE_SUPERVISOR = "supervisor"
+    "supervisor": {
+        "supervisor_main", "supervisor_points_list", "supervisor_users_list",
+        "supervisor_add_seller", "supervisor_point_shifts",
+        "supervisor_user_shifts", "supervisor_cities", "supervisor_reports",
+        "point_actions", "point_shifts", "shift_detail",
+        "contact_seller",
+    },
+    # config.ROLE_SELLER = "seller"
+    "seller": {
+        "seller_open_shift", "seller_close_shift", "seller_my_shift",
+        "seller_contact", "end_chat",
+    },
+}
+
+# Общие команды для всех ролей
+COMMON_COMMANDS: set = {
+    "main_menu", "back", "paginate", "confirm", "cancel", "apply_shift",
+}
 
 
 # =====================================================================
@@ -65,7 +117,6 @@ def build_admin_main_menu() -> VKKeyboard:
 def build_admin_users_menu() -> VKKeyboard:
     """Подменю управления пользователями (админ)."""
     kb = VKKeyboard()
-    kb.add_callback_button("📋 Список пользователей", {"cmd": "admin_list_users"}, color="primary")
     kb.add_callback_button("➕ Добавить пользователя", {"cmd": "admin_add_user"}, color="positive")
     kb.add_callback_button("🔄 Назначить роль", {"cmd": "admin_set_role"}, color="primary")
     kb.add_back_button({"cmd": "menu", "menu": "main"})
@@ -94,7 +145,12 @@ def build_admin_assignments_menu() -> VKKeyboard:
 def build_supervisor_cities_menu(cities_data: list) -> VKKeyboard:
     """Меню выбора города для супервайзера."""
     kb = VKKeyboard()
-    for city, _ in cities_data:
+    
+    # If too many cities, need pagination - but this function doesn't have page param
+    # For now, limit to safe amount or use pagination in the handler
+    items_to_show = cities_data[:ITEMS_PER_PAGE - 3] if len(cities_data) > ITEMS_PER_PAGE - 3 else cities_data
+    
+    for city, _ in items_to_show:
         kb.add_callback_button(
             f"🏙️ {city.name}",
             {"cmd": "menu", "menu": "supervisor_points", "city_id": city.id},
@@ -117,15 +173,20 @@ def build_supervisor_cities_menu(cities_data: list) -> VKKeyboard:
 def build_supervisor_points_menu(cities_data: list, selected_city_id: int) -> VKKeyboard:
     """Меню списка точек в выбранном городе для супервайзера."""
     kb = VKKeyboard()
+    
+    # Collect points for selected city
+    points_to_show = []
     for city, points in cities_data:
-        if city.id != selected_city_id:
-            continue
-        for point in points:
-            kb.add_callback_button(
-                f"📍 {point.name}",
-                {"cmd": "menu", "menu": "point_actions", "point_id": point.id},
-                color="primary"
-            )
+        if city.id == selected_city_id:
+            points_to_show = points[:ITEMS_PER_PAGE - 3]  # Leave room for back + main_menu
+            break
+    
+    for point in points_to_show:
+        kb.add_callback_button(
+            f"📍 {point.name}",
+            {"cmd": "menu", "menu": "point_actions", "point_id": point.id},
+            color="primary"
+        )
     kb.add_back_button({"cmd": "menu", "menu": "main"})
     kb.add_main_menu_button()
     return kb
@@ -300,8 +361,21 @@ async def handle_main_menu(event: Event) -> Tuple[str, Optional[dict]]:
     user = await get_user_by_vk_id(event.user_id)
     if not user:
         return (
-            "👋 Добро пожаловать! Используйте /start для регистрации.",
+            "👋 Добро пожаловать!\n\n"
+            "❌ Вы не зарегистрированы в системе.\n"
+            "Обратитесь к супервайзеру или администратору для добавления.",
             None
+        )
+
+    # Если пользователь не активен (ожидает заявку) — показываем кнопку подачи заявки
+    if not user.is_active:
+        kb = VKKeyboard()
+        kb.add_callback_button("📝 Подать заявку", {"cmd": "apply_shift"}, color="positive")
+        return (
+            "👋 **Добро пожаловать!**\n\n"
+            "⏳ Ваша заявка ожидает одобрения.\n"
+            "Нажмите «📝 Подать заявку» для активации аккаунта.",
+            kb.get_keyboard()
         )
 
     role_label = _get_role_label(user.role)
@@ -348,6 +422,7 @@ async def handle_admin_users_menu(event: Event) -> Tuple[str, Optional[dict]]:
     """Меню управления пользователями (админ)."""
     session = session_manager.get_session(event.user_id)
     session.push_menu("admin_users")
+    session_manager.set_awaiting_text(event.user_id, None)
 
     kb = build_admin_users_menu()
     return (
@@ -445,30 +520,43 @@ async def handle_report_users(event: Event) -> Tuple[str, Optional[dict]]:
         config.ROLE_SELLER: "🛒",
     }
 
-    lines = ["👥 **Все пользователи:**\n"]
-    kb = VKKeyboard()
-
-    for user in users:
-        icon = role_labels.get(user.role, "❓")
-        point = await get_user_point(user.id)
-        point_name = f" @ {point.name}" if point else ""
-        lines.append(f"{icon} **{user.username}** (ID {user.vk_id}){point_name}")
-        kb.add_callback_button(
-            f"{icon} {user.username}",
-            {"cmd": "user_detail", "user_id": user.id},
-            color="primary"
-        )
-
+    page = event.payload.get("page", 0)
+    
     # Определяем, куда возвращаться: из Users меню или Reports
     cmd = event.payload.get("cmd", "")
     if cmd == "admin_list_users":
         back_menu = "admin_users"
     else:
         back_menu = "admin_reports"
-    kb.add_back_button({"cmd": "menu", "menu": back_menu})
-    kb.add_main_menu_button()
 
-    return "\n".join(lines), kb.get_keyboard()
+    def user_to_button(user) -> Dict[str, Any]:
+        icon = role_labels.get(user.role, "❓")
+        return {
+            "text": f"{icon} {user.username}",
+            "payload": {"cmd": "user_detail", "user_id": user.id},
+            "color": "primary",
+        }
+
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=users,
+        item_to_button=user_to_button,
+        base_payload={"origin_cmd": "admin_list_users", "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": back_menu},
+    )
+
+    lines = [f"👥 **Все пользователи:**{page_label}\n"]
+    start_idx = page * ITEMS_PER_PAGE
+    end_idx = start_idx + ITEMS_PER_PAGE
+    page_users = users[start_idx:end_idx]
+    
+    for user in page_users:
+        icon = role_labels.get(user.role, "❓")
+        point = await get_user_point(user.id)
+        point_name = f" @ {point.name}" if point else ""
+        lines.append(f"{icon} **{user.username}** (ID {user.vk_id}){point_name}")
+
+    return "\n".join(lines), kb
 
 
 async def handle_report_shifts(event: Event) -> Tuple[str, Optional[dict]]:
@@ -597,6 +685,11 @@ async def handle_user_detail(event: Event, user_id: int) -> Tuple[str, Optional[
                 color="primary"
             )
 
+    kb.add_callback_button(
+        "🗑️ Удалить пользователя",
+        {"cmd": "admin_delete_user", "user_id": user.id, "vk_id": user.vk_id},
+        color="negative"
+    )
     kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
     kb.add_main_menu_button()
 
@@ -721,24 +814,37 @@ async def handle_point_shifts(event: Event, point_id: int) -> Tuple[str, Optiona
             build_back_menu({"cmd": "menu", "menu": "point_actions", "point_id": point_id}).get_keyboard()
         )
 
-    lines = ["📅 **История смен:**\n"]
-    kb = VKKeyboard()
-
-    for shift in point_shifts:
+    page = event.payload.get("page", 0)
+    
+    def shift_to_button(shift) -> Dict[str, Any]:
         status_icon = "🟢" if shift.status == config.SHIFT_STATUS_OPEN else "🔴"
         date_str = shift.started_at.strftime("%d.%m %H:%M")
-        label = f"{status_icon} #{shift.id} от {date_str}"
+        return {
+            "text": f"{status_icon} #{shift.id} от {date_str}",
+            "payload": {"cmd": "shift_detail", "shift_id": shift.id, "point_id": point_id},
+            "color": "primary",
+        }
+
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=point_shifts,
+        item_to_button=shift_to_button,
+        base_payload={"origin_cmd": "point_shifts", "point_id": point_id, "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": "point_actions", "point_id": point_id},
+        main_menu=True,
+    )
+
+    lines = [f"📅 **История смен:**{page_label}\n"]
+    start_idx = page * ITEMS_PER_PAGE
+    end_idx = start_idx + ITEMS_PER_PAGE
+    page_shifts = point_shifts[start_idx:end_idx]
+    
+    for shift in page_shifts:
+        status_icon = "🟢" if shift.status == config.SHIFT_STATUS_OPEN else "🔴"
+        date_str = shift.started_at.strftime("%d.%m %H:%M")
         lines.append(f"{status_icon} **Смена #{shift.id}** — {date_str}")
-        kb.add_callback_button(
-            label,
-            {"cmd": "shift_detail", "shift_id": shift.id, "point_id": point_id},
-            color="primary"
-        )
 
-    kb.add_back_button({"cmd": "menu", "menu": "point_actions", "point_id": point_id})
-    kb.add_main_menu_button()
-
-    return "\n".join(lines), kb.get_keyboard()
+    return "\n".join(lines), kb
 
 
 async def handle_shift_detail(event: Event, shift_id: int) -> Tuple[str, Optional[dict]]:
@@ -995,6 +1101,7 @@ async def handle_supervisor_main_menu(event: Event) -> Tuple[str, Optional[dict]
 
     session = session_manager.get_session(event.user_id)
     session.push_menu("supervisor_main")
+    session_manager.set_awaiting_text(event.user_id, None)
 
     kb = build_supervisor_main_menu()
     return (
@@ -1134,6 +1241,305 @@ async def handle_supervisor_user_shifts(event: Event, user_id: int) -> Tuple[str
 
 
 # =====================================================================
+# ХЕНДЛЕРЫ УПРАВЛЕНИЯ ПРИВЯЗКАМИ СУПЕРВАЙЗЕРОВ (АДМИН)
+# =====================================================================
+
+async def handle_admin_assign_city(event: Event) -> Tuple[str, Optional[dict]]:
+    """Показывает список городов для назначения супервайзеру."""
+    page = event.payload.get("page", 0)
+    session = session_manager.get_session(event.user_id)
+    session.push_menu("admin_assign_city")
+
+    cities = await list_cities()
+    if not cities:
+        return "📭 Города не найдены.", build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
+
+    lines = ["🏙️ **Выберите город для назначения супервайзеру:**\n"]
+
+    if len(cities) <= 5:
+        for city in cities:
+            lines.append(f"• {city.name}")
+        kb = VKKeyboard()
+        for city in cities:
+            kb.add_callback_button(
+                f"🏙️ {city.name}",
+                {"cmd": "admin_assign_city_choose_supervisor", "city_id": city.id},
+                color="primary"
+            )
+        kb.add_back_button({"cmd": "menu", "menu": "admin_assignments"})
+        kb.add_main_menu_button()
+        return "\n".join(lines), kb.get_keyboard()
+
+    # С пагинацией
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=cities,
+        item_to_button=lambda c: {
+            "text": f"🏙️ {c.name}",
+            "payload": {"cmd": "admin_assign_city_choose_supervisor", "city_id": c.id},
+            "color": "primary",
+        },
+        base_payload={"origin_cmd": "admin_assign_city", "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": "admin_assignments"},
+    )
+    lines.append(f" ({page + 1}/{total_pages})" if total_pages > 1 else "")
+    return "\n".join(lines), kb
+
+
+async def handle_admin_assign_city_choose_supervisor(event: Event, city_id: int) -> Tuple[str, Optional[dict]]:
+    """Показывает список супервайзеров для назначения на город (с пагинацией)."""
+    from ..services.point_service import get_city_by_id
+    city = await get_city_by_id(city_id)
+    city_name = city.name if city else f"ID {city_id}"
+
+    supervisors = await get_all_supervisors()
+    if not supervisors:
+        return (
+            f"❌ Нет супервайзеров в системе. Сначала назначьте роль 'supervisor' пользователю.",
+            build_back_menu({"cmd": "admin_assign_city"}).get_keyboard()
+        )
+
+    session = session_manager.get_session(event.user_id)
+    session.push_menu("admin_assign_city_choose_supervisor")
+
+    page = event.payload.get("page", 0)
+    lines = [f"🏙️ **{city_name}**\n\n👤 **Выберите супервайзера:**\n"]
+
+    if len(supervisors) <= 5:
+        for sup in supervisors:
+            lines.append(f"• {sup.username or f'VK ID {sup.vk_id}'}")
+        kb = VKKeyboard()
+        for sup in supervisors:
+            kb.add_callback_button(
+                f"👤 {sup.username or f'ID {sup.vk_id}'}",
+                {"cmd": "admin_assign_city_confirm", "city_id": city_id, "supervisor_id": sup.id},
+                color="primary"
+            )
+        kb.add_back_button({"cmd": "admin_assign_city"})
+        kb.add_main_menu_button()
+        return "\n".join(lines), kb.get_keyboard()
+
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=supervisors,
+        item_to_button=lambda sup: {
+            "text": f"👤 {sup.username or f'ID {sup.vk_id}'}",
+            "payload": {"cmd": "admin_assign_city_confirm", "city_id": city_id, "supervisor_id": sup.id},
+            "color": "primary",
+        },
+        base_payload={"origin_cmd": "admin_assign_city_choose_supervisor", "city_id": city_id, "page": 0},
+        current_page=page,
+        back_payload={"cmd": "admin_assign_city"},
+    )
+    return "\n".join(lines), kb
+
+
+async def handle_admin_assign_city_confirm(event: Event, city_id: int, supervisor_id: int) -> Tuple[str, Optional[dict]]:
+    """Подтверждает назначение супервайзера на все точки города."""
+    success, message = await assign_supervisor_to_city(supervisor_id, city_id)
+    kb = VKKeyboard()
+    kb.add_back_button({"cmd": "menu", "menu": "admin_assignments"})
+    kb.add_main_menu_button()
+    return message, kb.get_keyboard()
+
+
+async def handle_admin_assign_points(event: Event) -> Tuple[str, Optional[dict]]:
+    """Показывает список точек для назначения супервайзеру (с пагинацией, если >10)."""
+    page = event.payload.get("page", 0)
+    session = session_manager.get_session(event.user_id)
+    session.push_menu("admin_assign_points")
+
+    from ..services.point_service import get_all_points
+    points = await get_all_points()
+    if not points:
+        return "📭 Точки не найдены.", build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
+
+    lines = ["📍 **Выберите точку для назначения супервайзеру:**\n"]
+
+    if len(points) <= 4:
+        for point in points:
+            lines.append(f"• {point.name}")
+        kb = VKKeyboard()
+        for point in points:
+            kb.add_callback_button(
+                f"📍 {point.name}",
+                {"cmd": "admin_assign_point_choose_supervisor", "point_id": point.id},
+                color="primary"
+            )
+        kb.add_back_button({"cmd": "menu", "menu": "admin_assignments"})
+        kb.add_main_menu_button()
+        return "\n".join(lines), kb.get_keyboard()
+
+    # С пагинацией
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=points,
+        item_to_button=lambda p: {
+            "text": f"📍 {p.name}",
+            "payload": {"cmd": "admin_assign_point_choose_supervisor", "point_id": p.id},
+            "color": "primary",
+        },
+        base_payload={"origin_cmd": "admin_assign_points", "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": "admin_assignments"},
+    )
+    return "\n".join(lines), kb
+
+
+async def handle_admin_assign_point_choose_supervisor(event: Event, point_id: int) -> Tuple[str, Optional[dict]]:
+    """Показывает список супервайзеров для назначения на точку (с пагинацией)."""
+    point = await get_point_by_id(point_id)
+    point_name = point.name if point else f"ID {point_id}"
+
+    supervisors = await get_all_supervisors()
+    if not supervisors:
+        return (
+            f"❌ Нет супервайзеров в системе.",
+            build_back_menu({"cmd": "admin_assign_points"}).get_keyboard()
+        )
+
+    session = session_manager.get_session(event.user_id)
+    session.push_menu("admin_assign_point_choose_supervisor")
+
+    page = event.payload.get("page", 0)
+    lines = [f"📍 **{point_name}**\n\n👤 **Выберите супервайзера:**\n"]
+
+    if len(supervisors) <= 5:
+        for sup in supervisors:
+            lines.append(f"• {sup.username or f'VK ID {sup.vk_id}'}")
+        kb = VKKeyboard()
+        for sup in supervisors:
+            kb.add_callback_button(
+                f"👤 {sup.username or f'ID {sup.vk_id}'}",
+                {"cmd": "admin_assign_point_confirm", "point_id": point_id, "supervisor_id": sup.id},
+                color="primary"
+            )
+        kb.add_back_button({"cmd": "admin_assign_points"})
+        kb.add_main_menu_button()
+        return "\n".join(lines), kb.get_keyboard()
+
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=supervisors,
+        item_to_button=lambda sup: {
+            "text": f"👤 {sup.username or f'ID {sup.vk_id}'}",
+            "payload": {"cmd": "admin_assign_point_confirm", "point_id": point_id, "supervisor_id": sup.id},
+            "color": "primary",
+        },
+        base_payload={"origin_cmd": "admin_assign_point_choose_supervisor", "point_id": point_id, "page": 0},
+        current_page=page,
+        back_payload={"cmd": "admin_assign_points"},
+    )
+    return "\n".join(lines), kb
+
+
+async def handle_admin_assign_point_confirm(event: Event, point_id: int, supervisor_id: int) -> Tuple[str, Optional[dict]]:
+    """Подтверждает назначение супервайзера на точку."""
+    success, message = await assign_supervisor_to_point(supervisor_id, point_id)
+    kb = VKKeyboard()
+    kb.add_back_button({"cmd": "menu", "menu": "admin_assignments"})
+    kb.add_main_menu_button()
+    return message, kb.get_keyboard()
+
+
+async def handle_admin_view_assignments(event: Event) -> Tuple[str, Optional[dict]]:
+    """Показывает все привязки супервайзеров (с пагинацией)."""
+    from ..models.city import City
+    from ..services.point_service import get_all_assignments_grouped
+
+    page = event.payload.get("page", 0)
+
+    all_assignments = await get_all_assignments_grouped()
+    if not all_assignments:
+        return (
+            "📭 Нет привязок супервайзеров.",
+            build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
+        )
+
+    # Строим плоский список кнопок удаления для каждой привязки
+    assignment_buttons = []  # {"text": ..., "payload": ...}
+    lines = ["📋 **Текущие привязки супервайзеров:**\n"]
+
+    for sup, points in all_assignments:
+        sup_name = sup.username or f"VK ID {sup.vk_id}"
+        if not points:
+            lines.append(f"👤 **{sup_name}** (ID: {sup.id}): 📭 нет привязок\n")
+        else:
+            # Группируем точки по городам
+            city_groups: dict = {}
+            for point, city in points:
+                if city.id not in city_groups:
+                    city_groups[city.id] = {"city": city, "points": []}
+                city_groups[city.id]["points"].append(point)
+
+            for cid, group in city_groups.items():
+                city_name = group["city"].name
+                pts = group["points"]
+                for p in pts:
+                    assignment_buttons.append({
+                        "text": f"❌ {sup_name} → {city_name}: {p.name}",
+                        "payload": {"cmd": "admin_remove_assignment", "supervisor_id": sup.id, "point_id": p.id},
+                        "color": "negative",
+                    })
+                # Кнопка удалить все точки города (если >1)
+                if len(pts) > 1:
+                    assignment_buttons.append({
+                        "text": f"🗑️ {sup_name} → весь {city_name}",
+                        "payload": {"cmd": "admin_remove_city_assignments", "supervisor_id": sup.id, "city_id": cid},
+                        "color": "negative",
+                    })
+
+    total_count = len(assignment_buttons)
+
+    if total_count == 0:
+        return (
+            "📭 Нет привязок супервайзеров.",
+            build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
+        )
+
+    if total_count <= 3:
+        lines.append(f"Всего привязок: {total_count}\n")
+        kb = VKKeyboard()
+        for btn in assignment_buttons:
+            lines.append(f"• {btn['text']}")
+            kb.add_callback_button(btn["text"], btn["payload"], btn["color"])
+        kb.add_back_button({"cmd": "menu", "menu": "admin_assignments"})
+        kb.add_main_menu_button()
+        return "\n".join(lines), kb.get_keyboard()
+
+    # С пагинацией
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=assignment_buttons,
+        item_to_button=lambda btn: {
+            "text": btn["text"],
+            "payload": btn["payload"],
+            "color": btn["color"],
+        },
+        base_payload={"origin_cmd": "admin_view_assignments", "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": "admin_assignments"},
+        main_menu=False,
+    )
+    lines.append(f"Всего привязок: {total_count}{page_label}\n")
+    return "\n".join(lines), kb
+
+
+async def handle_admin_remove_assignment(event: Event, supervisor_id: int, point_id: int) -> Tuple[str, Optional[dict]]:
+    """Удаляет привязку супервайзера к точке."""
+    success, message = await remove_supervisor_from_point(supervisor_id, point_id)
+    kb = VKKeyboard()
+    kb.add_back_button({"cmd": "admin_view_assignments"})
+    kb.add_main_menu_button()
+    return message, kb.get_keyboard()
+
+
+async def handle_admin_remove_city_assignments(event: Event, supervisor_id: int, city_id: int) -> Tuple[str, Optional[dict]]:
+    """Удаляет все привязки супервайзера к точкам города."""
+    success, message = await remove_supervisor_from_city(supervisor_id, city_id)
+    kb = VKKeyboard()
+    kb.add_back_button({"cmd": "admin_view_assignments"})
+    kb.add_main_menu_button()
+    return message, kb.get_keyboard()
+
+
+# =====================================================================
 # ДИСПЕТЧЕР НАВИГАЦИИ (MAP команд -> хендлеров)
 # =====================================================================
 
@@ -1167,13 +1573,147 @@ NAV_HANDLERS = {
 }
 
 
+# =====================================================================
+# ХЕНДЛЕРЫ НАЗНАЧЕНИЯ РОЛИ (АДМИН)
+# =====================================================================
+
+async def handle_admin_set_role_users(event: Event) -> Tuple[str, Optional[dict]]:
+    """Список пользователей для назначения роли (админ)."""
+    from ..services.point_service import get_all_users
+
+    users = await get_all_users()
+    if not users:
+        return "📭 Пользователи не найдены.", build_back_menu({"cmd": "menu", "menu": "admin_users"}).get_keyboard()
+
+    role_labels = {
+        config.ROLE_ADMIN: "👑",
+        config.ROLE_SUPERVISOR: "🔍",
+        config.ROLE_SELLER: "🛒",
+    }
+
+    page = event.payload.get("page", 0)
+
+    def user_to_button(user) -> Dict[str, Any]:
+        icon = role_labels.get(user.role, "❓")
+        return {
+            "text": f"{icon} {user.username}",
+            "payload": {"cmd": "admin_set_role_choose_role", "user_id": user.id, "vk_id": user.vk_id},
+            "color": "primary",
+        }
+
+    page_label, total_pages, kb = build_paginated_keyboard(
+        items=users,
+        item_to_button=user_to_button,
+        base_payload={"origin_cmd": "admin_set_role_choose_user", "page": 0},
+        current_page=page,
+        back_payload={"cmd": "menu", "menu": "admin_users"},
+    )
+
+    lines = [f"🔄 **Выберите пользователя для смены роли:**{page_label}\n"]
+    start_idx = page * ITEMS_PER_PAGE
+    end_idx = start_idx + ITEMS_PER_PAGE
+    page_users = users[start_idx:end_idx]
+
+    for user in page_users:
+        icon = role_labels.get(user.role, "❓")
+        lines.append(f"{icon} **{user.username}** (VK ID: {user.vk_id})")
+
+    return "\n".join(lines), kb
+
+
+async def handle_admin_set_role_choose_role(event: Event, user_id: int, vk_id: str) -> Tuple[str, Optional[dict]]:
+    """Меню выбора новой роли для пользователя (админ)."""
+    from ..auth import get_user_by_vk_id as get_user
+
+    user = await get_user(vk_id)
+    if not user:
+        return "❌ Пользователь не найден.", None
+
+    current_role_label = _get_role_label(user.role)
+
+    kb = VKKeyboard()
+    kb.add_callback_button("👑 Администратор", {"cmd": "admin_set_role_confirm", "user_id": user_id, "vk_id": vk_id, "role": config.ROLE_ADMIN}, color="primary")
+    kb.add_callback_button("🔍 Супервайзер", {"cmd": "admin_set_role_confirm", "user_id": user_id, "vk_id": vk_id, "role": config.ROLE_SUPERVISOR}, color="primary")
+    kb.add_callback_button("🛒 Продавец", {"cmd": "admin_set_role_confirm", "user_id": user_id, "vk_id": vk_id, "role": config.ROLE_SELLER}, color="primary")
+    kb.add_back_button({"cmd": "admin_set_role"})
+
+    return (
+        f"👤 **{user.username}**\n"
+        f"Текущая роль: {current_role_label}\n\n"
+        f"Выберите новую роль:",
+        kb.get_keyboard()
+    )
+
+
+async def handle_admin_set_role_confirm(event: Event, user_id: int, vk_id: str, role: str) -> Tuple[str, Optional[dict]]:
+    """Подтверждение смены роли (админ)."""
+    from ..auth import get_user_by_vk_id as get_user
+
+    user = await get_user(vk_id)
+    if not user:
+        return "❌ Пользователь не найден.", None
+
+    username = user.username
+    current_role_label = _get_role_label(user.role)
+    new_role_label = _get_role_label(role)
+
+    kb = VKKeyboard()
+    kb.add_confirm_buttons("set_role", {"user_id": user_id, "vk_id": vk_id, "role": role})
+    kb.add_back_button({"cmd": "admin_set_role_choose_role", "user_id": user_id, "vk_id": vk_id})
+
+    return (
+        f"⚠️ **Подтвердите смену роли**\n\n"
+        f"👤 Пользователь: {username}\n"
+        f"📋 Текущая роль: {current_role_label}\n"
+        f"📋 Новая роль: {new_role_label}\n\n"
+        f"Вы уверены, что хотите сменить роль?",
+        kb.get_keyboard()
+    )
+
+
 async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
     """
     Маршрутизирует callback-событие к соответствующему хендлеру.
+    Включает RBAC-проверку через Redis-кэш ролей.
     """
     cmd = event.payload.get("cmd", "")
     menu = event.payload.get("menu", "")
     logger.info("Routing callback: cmd=%s, menu=%s, payload=%s", cmd, menu, event.payload)
+
+    # 0. RBAC-проверка через Redis-кэш
+    # Определяем команду для проверки: если cmd="menu", проверяем menu; иначе проверяем cmd
+    check_cmd = menu if cmd == "menu" else cmd
+    
+    if check_cmd and check_cmd not in COMMON_COMMANDS:
+        from ..redis_client import get_cached_role, set_cached_role
+        
+        vk_id_str = str(event.user_id)
+        role = await get_cached_role(vk_id_str)
+        
+        if not role:
+            # Нет в кэше — запрос к БД + запись в Redis
+            user = await get_user_by_vk_id(event.user_id)
+            if not user or not user.is_active:
+                return (
+                    "❌ **Нет доступа**\n\n"
+                    "Вы не зарегистрированы или не активированы.\n"
+                    "Нажмите «🏠 Главное меню».",
+                    None
+                )
+            role = user.role
+            await set_cached_role(vk_id_str, role)
+        
+        # Проверка: есть ли команда в разрешённых для роли
+        allowed = ROLE_COMMANDS.get(role, set()) | COMMON_COMMANDS
+        if check_cmd not in allowed:
+            role_label = _get_role_label(role)
+            return (
+                f"❌ **Нет доступа к этой функции**\n\n"
+                f"Ваша роль: {role_label}\n"
+                f"Возможно, ваша роль была изменена.\n"
+                f"Нажмите «🏠 Главное меню» для актуального меню.",
+                None
+            )
 
     # 1. Обработка меню
     if cmd == "menu":
@@ -1235,28 +1775,57 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
         return text, kb.get_keyboard()
 
     elif cmd == "admin_set_role":
-        return (
-            "🛠️ **Назначение роли**\n\nФункция в разработке.",
-            build_back_menu({"cmd": "menu", "menu": "admin_users"}).get_keyboard()
-        )
+        return await handle_admin_set_role_users(event)
+    elif cmd == "admin_set_role_choose_user":
+        return await handle_admin_set_role_users(event)
+    elif cmd == "admin_set_role_choose_role":
+        user_id = event.payload.get("user_id")
+        vk_id = event.payload.get("vk_id")
+        if user_id and vk_id:
+            return await handle_admin_set_role_choose_role(event, user_id, vk_id)
+    elif cmd == "admin_set_role_confirm":
+        user_id = event.payload.get("user_id")
+        vk_id = event.payload.get("vk_id")
+        role = event.payload.get("role")
+        if user_id and vk_id and role:
+            return await handle_admin_set_role_confirm(event, user_id, vk_id, role)
 
     elif cmd == "admin_assign_city":
-        return (
-            "🛠️ **Назначение города супервайзеру**\n\nФункция в разработке.",
-            build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
-        )
+        return await handle_admin_assign_city(event)
+    elif cmd == "admin_assign_city_choose_supervisor":
+        city_id = event.payload.get("city_id")
+        if city_id:
+            return await handle_admin_assign_city_choose_supervisor(event, city_id)
+    elif cmd == "admin_assign_city_confirm":
+        city_id = event.payload.get("city_id")
+        supervisor_id = event.payload.get("supervisor_id")
+        if city_id and supervisor_id:
+            return await handle_admin_assign_city_confirm(event, city_id, supervisor_id)
 
     elif cmd == "admin_assign_points":
-        return (
-            "🛠️ **Назначение точек супервайзеру**\n\nФункция в разработке.",
-            build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
-        )
+        return await handle_admin_assign_points(event)
+    elif cmd == "admin_assign_point_choose_supervisor":
+        point_id = event.payload.get("point_id")
+        if point_id:
+            return await handle_admin_assign_point_choose_supervisor(event, point_id)
+    elif cmd == "admin_assign_point_confirm":
+        point_id = event.payload.get("point_id")
+        supervisor_id = event.payload.get("supervisor_id")
+        if point_id and supervisor_id:
+            return await handle_admin_assign_point_confirm(event, point_id, supervisor_id)
 
     elif cmd == "admin_view_assignments":
-        return (
-            "🛠️ **Текущие привязки супервайзеров**\n\nФункция в разработке.",
-            build_back_menu({"cmd": "menu", "menu": "admin_assignments"}).get_keyboard()
-        )
+        return await handle_admin_view_assignments(event)
+    elif cmd == "admin_remove_assignment":
+        supervisor_id = event.payload.get("supervisor_id")
+        point_id = event.payload.get("point_id")
+        if supervisor_id and point_id:
+            return await handle_admin_remove_assignment(event, supervisor_id, point_id)
+    elif cmd == "admin_remove_city_assignments":
+        supervisor_id = event.payload.get("supervisor_id")
+        city_id = event.payload.get("city_id")
+        if supervisor_id and city_id:
+            return await handle_admin_remove_city_assignments(event, supervisor_id, city_id)
 
     elif cmd == "admin_add_point":
         return (
@@ -1268,10 +1837,12 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
         session_manager.set_awaiting_text(event.user_id, "admin_add_user_vk_id")
         session = session_manager.get_session(event.user_id)
         session.pending_add_user_data = {"is_admin": True}
+        kb = VKKeyboard()
+        kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
         return (
             "👤 **Добавление пользователя**\n\n"
-            "Введите VK ID нового пользователя (число):",
-            None
+            "Введите VK ID нового пользователя:",
+            kb.get_keyboard()
         )
 
     elif cmd == "admin_add_user_choose_role":
@@ -1296,29 +1867,60 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
         vk_id = session.pending_add_user_data.get("vk_id")
         if not vk_id or not role:
             return "❌ Ошибка: не хватает данных.", None
-        try:
-            vk_id_int = int(vk_id)
-        except ValueError:
-            return "❌ VK ID должен быть числом.", None
-        from ..auth import get_or_create_user
-        user = await get_or_create_user(vk_id=vk_id_int, username=f"user_{vk_id_int}", role=role)
+        from ..auth import create_pending_user
+        success, message, user = await create_pending_user(
+            vk_id=vk_id,
+            role=role,
+            username=f"user_{vk_id}",
+        )
         session.pending_add_user_data = {}
         session.push_menu("admin_users")
         kb = build_admin_users_menu()
         kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
-        return (
-            f"✅ Пользователь создан!\n\nVK ID: {vk_id_int}\nРоль: {role}\nUsername: {user.username}",
-            kb.get_keyboard()
-        )
+        if success:
+            return (
+                f"✅ Пользователь добавлен!\n\nVK ID: {vk_id}\nРоль: {role}\n"
+                f"Статус: ⏳ Ожидает заявку\n\n"
+                f"Пользователь должен подать заявку — бот автоматически её одобрит.",
+                kb.get_keyboard()
+            )
+        return message, kb.get_keyboard()
+
+    elif cmd == "apply_shift":
+        # Подача заявки пользователем (активация аккаунта)
+        from ..rate_limiter import rate_limiter
+        from ..auth import activate_user
+
+        # Проверка лимита подачи заявок (DDoS защита)
+        if not rate_limiter.check_apply_limit(event.user_id):
+            remaining = rate_limiter.get_ban_remaining(event.user_id)
+            if remaining > 0:
+                return (
+                    f"⚠️ Слишком много попыток. Вы заблокированы на {remaining} сек.",
+                    None
+                )
+            return (
+                f"⚠️ Слишком много попыток подачи заявки. Подождите {config.RATE_LIMIT_APPLY_WINDOW} сек.",
+                None
+            )
+
+        # Проверяем наличие пользователя с is_active=False и активируем
+        success, message = await activate_user(event.user_id)
+        if success:
+            # Возвращаем главное меню с новой активной ролью
+            return await handle_main_menu(event)
+        return message, None
 
     elif cmd == "supervisor_add_seller":
         session_manager.set_awaiting_text(event.user_id, "supervisor_add_seller_vk_id")
         session = session_manager.get_session(event.user_id)
         session.pending_add_user_data = {"is_admin": False}
+        kb = VKKeyboard()
+        kb.add_back_button({"cmd": "supervisor_main"})
         return (
             "👤 **Добавление продавца**\n\n"
-            "Введите VK ID нового продавца (число):",
-            None
+            "Введите VK ID нового продавца:",
+            kb.get_keyboard()
         )
 
     elif cmd == "end_chat":
@@ -1429,6 +2031,26 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
         if user_id:
             return await handle_user_detail(event, user_id)
 
+    elif cmd == "admin_delete_user":
+        user_id = event.payload.get("user_id")
+        vk_id = event.payload.get("vk_id")
+        if user_id and vk_id:
+            # Показываем подтверждение удаления
+            kb = VKKeyboard()
+            kb.add_confirm_buttons("delete_user", {"user_id": user_id, "vk_id": vk_id})
+            kb.add_back_button({"cmd": "user_detail", "user_id": user_id})
+            return (
+                f"⚠️ **Подтвердите удаление**\n\n"
+                f"Пользователь VK ID: {vk_id}\n"
+                f"Будет полностью удалён из системы.\n\n"
+                f"Вы уверены?",
+                kb.get_keyboard()
+            )
+
+    elif cmd == "admin_delete_user_confirm":
+        # Обрабатываем через confirm с action=delete_user
+        pass
+
     # 4. Новые команды супервайзера
     elif cmd == "supervisor_main":
         return await handle_supervisor_main_menu(event)
@@ -1454,6 +2076,33 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
             return await handle_confirm_open_shift(event)
         elif action == "close_shift":
             return await handle_confirm_close_shift(event)
+        elif action == "delete_user":
+            vk_id = event.payload.get("vk_id")
+            if vk_id:
+                from ..auth import delete_user
+                success, message = await delete_user(vk_id)
+                # Redis обновится автоматически через триггер LISTEN/NOTIFY
+                kb = VKKeyboard()
+                kb.add_back_button({"cmd": "menu", "menu": "admin_users"})
+                kb.add_main_menu_button()
+                return message, kb.get_keyboard()
+        elif action == "set_role":
+            vk_id = event.payload.get("vk_id")
+            role = event.payload.get("role")
+            if vk_id and role:
+                from ..auth import set_user_role
+                success = await set_user_role(vk_id, role)
+                # Redis обновится автоматически через триггер LISTEN/NOTIFY
+                kb = VKKeyboard()
+                kb.add_callback_button("📋 Меню", {"cmd": "menu", "menu": "admin_users"}, color="primary")
+                if success:
+                    role_label = _get_role_label(role)
+                    return (
+                        f"✅ **Роль успешно сменена!**\n\n"
+                        f"Новая роль: {role_label}",
+                        kb.get_keyboard()
+                    )
+                return "❌ Ошибка при смене роли.", kb.get_keyboard()
 
     elif cmd == "cancel":
         session = session_manager.get_session(event.user_id)
@@ -1495,6 +2144,7 @@ async def handle_back(event: Event) -> Tuple[str, Optional[dict]]:
     """
     session = session_manager.get_session(event.user_id)
     session.pop_menu()
+    session_manager.set_awaiting_text(event.user_id, None)
     current = session.current_menu()
 
     # После pop() определяем, куда вернуться
