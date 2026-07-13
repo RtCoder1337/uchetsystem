@@ -3,11 +3,15 @@ SSE-слушатель для получения событий об обнов�
 
 Подключается к GET /api/v1/events, ждёт событие collection_completed,
 выдерживает задержку 10 секунд и затем возвращает управление вызывающему коду.
+
+Перед SSE-подключением выполняет синхронизацию: вызывает /api/v1/sync
+с датой последних данных бота и подтягивает пропущенные смены.
 """
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List
+from datetime import datetime, timedelta
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 import aiohttp
 
@@ -19,9 +23,153 @@ FETCH_DELAY_SECONDS = 10
 SSE_TIMEOUT_SECONDS = 120
 
 
+from collections.abc import Callable, Awaitable
+
+
+async def sync_catchup(
+    server_url: str,
+    last_date: str,
+    process_date_fn: Callable[[str, Dict[str, List[Dict[str, Any]]]], Awaitable[int]],
+) -> int:
+    """
+    Синхронизация: запрашивает у сервера список новых дат через /api/v1/sync
+    и для каждой даты (по возрастанию) вызывает process_date_fn для обработки смен.
+
+    Даты обрабатываются строго последовательно: сначала самая старая,
+    затем более новые — каждая дата проходит полный цикл fetch → parse → save
+    перед переходом к следующей.
+
+    Args:
+        server_url: URL сервера (например, http://localhost:8000)
+        last_date: Последняя дата данных у бота в формате YYYY-MM-DD
+        process_date_fn: async-функция, принимающая дату и словарь смен,
+                         возвращает количество сохранённых записей
+
+    Returns:
+        Общее количество сохранённых записей по всем датам
+    """
+    sync_url = f"{server_url.rstrip('/')}/api/v1/sync"
+    shifts_url = f"{server_url.rstrip('/')}/api/v1/shifts"
+
+    logger.info("Синхронизация с сервером: запрос дат новее %s", last_date)
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Запрашиваем список новых дат
+        try:
+            async with session.get(sync_url, params={"last_date": last_date}) as resp:
+                resp.raise_for_status()
+                sync_data = await resp.json()
+        except aiohttp.ClientError as e:
+            logger.error("Ошибка при вызове /api/v1/sync: %s", e)
+            return 0
+
+        if not sync_data.get("success"):
+            logger.error("API sync вернул ошибку: %s", sync_data)
+            return 0
+
+        new_dates: List[str] = sync_data.get("new_dates", [])
+        has_new = sync_data.get("has_new_data", False)
+
+        if not has_new or not new_dates:
+            logger.info("Нет новых дат после %s — синхронизация не требуется", last_date)
+            return 0
+
+        # Сортируем по возрастанию: от самой старой к самой новой
+        new_dates_sorted = sorted(new_dates)
+
+        logger.info(
+            "Найдено %d новых дат: %s. Обрабатываем последовательно...",
+            len(new_dates_sorted),
+            ", ".join(new_dates_sorted),
+        )
+
+        # 2. Для каждой даты (по возрастанию): fetch → process → следующая дата
+        total_saved = 0
+        for date_str in new_dates_sorted:
+            logger.info("Обработка даты %s...", date_str)
+            try:
+                shifts = await _fetch_shifts(session, shifts_url, date_str)
+                if not shifts:
+                    logger.info("Нет смен за %s — пропускаем", date_str)
+                    continue
+
+                saved = await process_date_fn(date_str, shifts)
+                total_saved += saved
+                logger.info("Дата %s обработана: сохранено %d записей", date_str, saved)
+            except Exception as e:
+                logger.error("Ошибка обработки даты %s: %s", date_str, e)
+
+    logger.info(
+        "Синхронизация завершена: обработано %d дат, всего сохранено %d записей",
+        len(new_dates_sorted),
+        total_saved,
+    )
+    return total_saved
+
+
+async def sse_event_stream(server_url: str) -> AsyncIterator[Dict[str, Any]]:
+    """
+    Долгоживущий асинхронный генератор SSE-событий.
+    Держит одно соединение, при разрыве переподключается.
+
+    Выдаёт события в формате:
+    {
+        "event": "collection_completed" | "no_new_data" | "collection_error",
+        "data": {...},
+        "timestamp": "2026-07-08T12:00:00"
+    }
+
+    Args:
+        server_url: URL сервера (например, http://localhost:8000)
+
+    Yields:
+        Словари с событиями
+    """
+    sse_url = f"{server_url.rstrip('/')}/api/v1/events"
+    RETRY_DELAY = 10  # секунд между переподключениями
+
+    logger.info("SSE-стрим запущен: %s", sse_url)
+
+    while True:
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=0)  # без таймаута
+            ) as session:
+                async with session.get(sse_url) as response:
+                    response.raise_for_status()
+
+                    current_data = ""
+                    async for line_bytes in response.content:
+                        line = line_bytes.decode("utf-8").rstrip("\n").rstrip("\r")
+
+                        if line == "":
+                            if current_data:
+                                try:
+                                    payload = json.loads(current_data)
+                                    logger.debug("SSE событие: %s", payload.get("event"))
+                                    yield payload
+                                except json.JSONDecodeError as e:
+                                    logger.warning("SSE parse error: %s", e)
+                                finally:
+                                    current_data = ""
+                        elif line.startswith("data: "):
+                            current_data = line[6:]
+
+                    logger.warning("SSE-стрим закрыт сервером, переподключение через %d сек", RETRY_DELAY)
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+            logger.error("SSE-ошибка: %s. Переподключение через %d сек", e, RETRY_DELAY)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("SSE-неожиданная ошибка: %s. Переподключение через %d сек", e, RETRY_DELAY)
+
+        await asyncio.sleep(RETRY_DELAY)
+
+
 async def wait_for_collection_and_fetch(
     server_url: str,
     date_str: str,
+    last_date: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Слушает SSE-события от сервера МойСклад, ждёт collection_completed,

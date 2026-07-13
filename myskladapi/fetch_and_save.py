@@ -11,12 +11,16 @@
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from datetime import datetime, timedelta
 
+# Добавляем корень проекта в sys.path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from myskladapi.client import MoySkladClient
 from myskladapi.parser import MoySkladParser
-from myskladapi.db_writer import get_store_to_point_id_sync
+from myskladapi.db_writer import get_last_moysklad_date_sync, get_store_to_point_id_sync
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +75,36 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
         logger.error(f"Сервер МойСклад недоступен: {e}")
         return 0
 
-    # 2. Слушаем SSE-события и ждём завершения сбора + задержка 10с
+    # 2. Синхронизация: проверяем, есть ли пропущенные даты (catch-up)
+    from myskladapi.sse_listener import sync_catchup
+
+    last_date = get_last_moysklad_date_sync()
+    if last_date:
+        last_date_str = last_date.strftime("%Y-%m-%d")
+        logger.info(f"Последняя дата в БД: {last_date_str}. Проверяем новые даты...")
+
+        async def _process_catchup_date(date_str: str, shifts: dict) -> int:
+            """Обрабатывает смены за одну дату: парсинг + запись в БД."""
+            store_to_point_id = get_store_to_point_id_sync()
+            parser = MoySkladParser()
+            parsed = parser.parse_shifts_grouped(shifts, store_to_point_id)
+            if not parsed:
+                return 0
+
+            from botapp.database import async_session_factory
+            from myskladapi.db_writer import MoySkladDBWriter
+
+            async with async_session_factory() as session:
+                writer = MoySkladDBWriter(session)
+                saved = await writer.save_shifts(parsed)
+            return saved
+
+        saved_catchup = await sync_catchup(server_url, last_date_str, _process_catchup_date)
+        logger.info(f"Catch-up: всего сохранено {saved_catchup} записей")
+    else:
+        logger.info("Нет данных МойСклад в БД — синхронизация не требуется")
+
+    # 3. Слушаем SSE-события и ждём завершения сбора + задержка 10с
     try:
         from myskladapi.sse_listener import wait_for_collection_and_fetch
         shifts_by_store = await wait_for_collection_and_fetch(server_url, date_str)
@@ -87,11 +120,11 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
         logger.info(f"Нет данных за {date_str}")
         return 0
 
-    # 3. Получаем маппинг точек из БД
+    # 4. Получаем маппинг точек из БД
     store_to_point_id = get_store_to_point_id_sync()
     logger.info(f"Загружено {len(store_to_point_id)} точек из БД")
 
-    # 4. Парсим данные
+    # 5. Парсим данные
     parser = MoySkladParser()
     parsed_shifts = parser.parse_shifts_grouped(shifts_by_store, store_to_point_id)
     logger.info(f"Распарсено {len(parsed_shifts)} смен")
@@ -100,7 +133,7 @@ async def fetch_and_save(date_str: str, server_url: str = "http://localhost:8000
         logger.warning("Нет смен для записи после парсинга")
         return 0
 
-    # 5. Записываем в БД
+    # 6. Записываем в БД
     from botapp.database import async_session_factory
     from myskladapi.db_writer import MoySkladDBWriter
 

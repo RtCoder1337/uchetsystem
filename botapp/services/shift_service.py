@@ -12,7 +12,7 @@ from sqlalchemy import select, func
 
 from ..config import config
 from ..database import async_session_factory
-from ..models.shift import SalesShift, ShiftDocument
+from ..models.shift import SalesShift, ShiftAction, ShiftDocument
 from ..models.supervisor_assignment import SupervisorAssignment
 from ..models.user import User
 
@@ -57,6 +57,17 @@ async def open_shift(
             start_balance=start_balance,
         )
         session.add(shift)
+        await session.flush()  # чтобы получить shift.id
+
+        # Запись в журнал действий
+        action = ShiftAction(
+            shift_id=shift.id,
+            user_id=user_id,
+            point_id=point_id,
+            action="open",
+            note=f"Начальный баланс: {start_balance} ₽",
+        )
+        session.add(action)
         await session.commit()
         await session.refresh(shift)
 
@@ -127,6 +138,16 @@ async def close_shift(
             file_size_bytes=0,  # Можно заполнить позже
         )
         session.add(doc)
+
+        # Запись в журнал действий
+        action = ShiftAction(
+            shift_id=shift_id,
+            user_id=user_id,
+            point_id=shift.point_id,
+            action="close",
+            note=f"Реальный баланс: {real_balance} ₽, вариация: {shift.variance} ₽",
+        )
+        session.add(action)
         await session.commit()
         await session.refresh(shift)
         var = shift.variance
@@ -206,8 +227,7 @@ async def get_shifts_for_supervisor_by_point(
             .limit(limit)
         )
         shifts = list(result.scalars().all())
-        total_income = Decimal(sum(s.total_sales or 0 for s in shifts))
-        return shifts, total_income
+    return shifts, await get_point_total_profit(point_id)
 
 
 async def get_supervisor_points_with_income(
@@ -215,6 +235,7 @@ async def get_supervisor_points_with_income(
 ) -> List[Tuple]:
     """
     Возвращает список (Point, Decimal total_income) для всех точек супервайзера.
+    Доход = SUM(proceeds_cash) + SUM(proceeds_no_cash) — два отдельных SELECT, сложение в Python.
     """
     from ..models.point import Point
 
@@ -231,14 +252,30 @@ async def get_supervisor_points_with_income(
         )
         points = list(result.scalars().all())
 
-        # Для каждой точки считаем общий доход
+        # Для каждой точки считаем общий доход (два отдельных SUM)
         result = []
         for point in points:
-            income_result = await session.execute(
-                select(func.coalesce(func.sum(SalesShift.total_sales), 0))
-                .where(SalesShift.point_id == point.id)
+            cash_r = await session.execute(
+                select(func.coalesce(func.sum(SalesShift.proceeds_cash), Decimal("0.00")))
+                .where(
+                    SalesShift.point_id == point.id,
+                    SalesShift.user_id.is_(None),
+                )
             )
-            total_income = income_result.scalar() or 0
+            no_cash_r = await session.execute(
+                select(func.coalesce(func.sum(SalesShift.proceeds_no_cash), Decimal("0.00")))
+                .where(
+                    SalesShift.point_id == point.id,
+                    SalesShift.user_id.is_(None),
+                )
+            )
+            cash_sum = cash_r.scalar()
+            no_cash_sum = no_cash_r.scalar()
+            total_income = (
+                Decimal(str(cash_sum)) if cash_sum is not None else Decimal("0.00")
+            ) + (
+                Decimal(str(no_cash_sum)) if no_cash_sum is not None else Decimal("0.00")
+            )
             result.append((point, total_income))
 
         return result
@@ -290,8 +327,7 @@ async def get_user_shifts_for_supervisor(
             .limit(limit)
         )
         shifts = list(result.scalars().all())
-        total_revenue = Decimal(sum(s.total_sales or 0 for s in shifts))
-        return shifts, total_revenue
+        return shifts, await get_user_total_profit(user_id)
 
 
 async def get_shifts_for_user(
@@ -355,22 +391,46 @@ async def get_shifts_for_point(point_id: int, limit: int = 10) -> List[SalesShif
 
 async def get_point_total_profit(point_id: int) -> Decimal:
     """
-    Возвращает общую выручку (proceeds_cash + proceeds_no_cash)
-    по всем закрытым сменам для указанной точки.
+    Возвращает общую выручку: SUM(proceeds_cash) + SUM(proceeds_no_cash)
+    только по записям МойСклад (user_id IS NULL) для указанной точки.
+    Два отдельных SELECT, сложение — в Python.
     """
     async with async_session_factory() as session:
-        result = await session.execute(
-            select(
-                func.coalesce(func.sum(SalesShift.proceeds_cash), 0)
-                + func.coalesce(func.sum(SalesShift.proceeds_no_cash), 0)
-            )
+        cash_result = await session.execute(
+            select(func.coalesce(func.sum(SalesShift.proceeds_cash), Decimal("0.00")))
             .where(
                 SalesShift.point_id == point_id,
-                SalesShift.status == config.SHIFT_STATUS_CLOSED,
+                SalesShift.user_id.is_(None),
             )
         )
-        total = result.scalar() or 0
-        return Decimal(str(total))
+        no_cash_result = await session.execute(
+            select(func.coalesce(func.sum(SalesShift.proceeds_no_cash), Decimal("0.00")))
+            .where(
+                SalesShift.point_id == point_id,
+                SalesShift.user_id.is_(None),
+            )
+        )
+        cash_sum = cash_result.scalar()
+        no_cash_sum = no_cash_result.scalar()
+        return (
+            Decimal(str(cash_sum)) if cash_sum is not None else Decimal("0.00")
+        ) + (
+            Decimal(str(no_cash_sum)) if no_cash_sum is not None else Decimal("0.00")
+        )
+
+
+async def get_user_total_profit(user_id: int) -> Decimal:
+    """
+    Возвращает общую выручку пользователя: SUM(proceeds_cash) + SUM(proceeds_no_cash)
+    по записям МойСклад (user_id IS NULL) на точке, закреплённой за пользователем.
+    """
+    from ..services.point_service import get_user_point
+
+    point = await get_user_point(user_id)
+    if not point:
+        return Decimal("0.00")
+
+    return await get_point_total_profit(point.id)
 
 
 async def get_shift_stats() -> dict:
@@ -395,14 +455,25 @@ async def get_shift_stats() -> dict:
         )
         closed_count = closed_count_result.scalar() or 0
 
-        sales_sum_result = await session.execute(
-            select(func.sum(SalesShift.total_sales))
+        cash_result = await session.execute(
+            select(func.coalesce(func.sum(SalesShift.proceeds_cash), Decimal("0.00")))
+            .where(SalesShift.user_id.is_(None))
         )
-        total_sales = sales_sum_result.scalar() or 0
+        no_cash_result = await session.execute(
+            select(func.coalesce(func.sum(SalesShift.proceeds_no_cash), Decimal("0.00")))
+            .where(SalesShift.user_id.is_(None))
+        )
+        cash_sum = cash_result.scalar()
+        no_cash_sum = no_cash_result.scalar()
+        total_cash = Decimal(str(cash_sum)) if cash_sum is not None else Decimal("0.00")
+        total_no_cash = Decimal(str(no_cash_sum)) if no_cash_sum is not None else Decimal("0.00")
+        total_sales = total_cash + total_no_cash
 
         return {
             "total": total_count,
             "open": open_count,
             "closed": closed_count,
+            "total_cash": float(total_cash),
+            "total_no_cash": float(total_no_cash),
             "total_sales": float(total_sales),
         }

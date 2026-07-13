@@ -481,6 +481,98 @@ class VKBotClient:
         if msg_id:
             session_manager.update_last_message(event.user_id, msg_id, event.peer_id)
 
+    async def _run_catchup_once(self):
+        """
+        Однократная синхронизация при старте бота:
+        запрашивает у сервера пропущенные даты и напрямую получает все продажи
+        за каждую дату, последовательно сохраняя в БД.
+        """
+        from myskladapi.db_writer import get_last_moysklad_date_sync, get_store_to_point_id_sync
+        from myskladapi.parser import MoySkladParser
+        from myskladapi.sse_listener import sync_catchup
+        from botapp.database import async_session_factory
+        from myskladapi.db_writer import MoySkladDBWriter
+
+        SERVER_URL = "http://localhost:8000"
+
+        last_date = get_last_moysklad_date_sync()
+        if not last_date:
+            # БД пуста — подтягиваем все доступные даты с сервера
+            last_date_str = "2020-01-01"
+            logger.info("Catch-up: БД пуста. Запрашиваем все доступные даты с %s...", last_date_str)
+        else:
+            last_date_str = last_date.strftime("%Y-%m-%d")
+        logger.info("Catch-up: последняя дата в БД %s. Запрашиваем пропущенные...", last_date_str)
+
+        async def _save_date(date_str: str, shifts: dict) -> int:
+            """Парсит смены за одну дату и сразу сохраняет в БД."""
+            store_to_point_id = get_store_to_point_id_sync()
+            parser = MoySkladParser()
+            parsed = parser.parse_shifts_grouped(shifts, store_to_point_id)
+            if not parsed:
+                return 0
+            async with async_session_factory() as session:
+                writer = MoySkladDBWriter(session)
+                return await writer.save_shifts(parsed)
+
+        total_saved = await sync_catchup(SERVER_URL, last_date_str, _save_date)
+        logger.info("Catch-up завершён: всего сохранено %d записей", total_saved)
+
+    async def _run_sync_poll_loop(self):
+        """
+        Фоновый цикл poll-синхронизации: каждые 2 минуты запрашивает
+        смены за вчерашний день и сохраняет в БД.
+        """
+        import aiohttp
+        from datetime import datetime, timedelta
+        from myskladapi.db_writer import get_store_to_point_id_sync, MoySkladDBWriter
+        from myskladapi.parser import MoySkladParser
+        from botapp.database import async_session_factory
+
+        SERVER_URL = "http://localhost:8000"
+        POLL_INTERVAL = 120  # секунд (2 минуты)
+
+        logger.info("Poll-синхронизация МойСклад запущена (каждые %d сек)", POLL_INTERVAL)
+        while self._running:
+            try:
+                yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+                logger.info("Poll-синхронизация: запрашиваем смены за %s", yesterday)
+
+                shifts_url = f"{SERVER_URL.rstrip('/')}/api/v1/shifts"
+                async with aiohttp.ClientSession() as http_session:
+                    async with http_session.get(shifts_url, params={"date": yesterday}) as resp:
+                        resp.raise_for_status()
+                        data = await resp.json()
+
+                if not data.get("success"):
+                    logger.warning("Poll-синхронизация: API вернул ошибку: %s", data.get("message"))
+                    await asyncio.sleep(POLL_INTERVAL)
+                    continue
+
+                shifts = data.get("shifts", {})
+                total = data.get("total", 0)
+                if not shifts:
+                    logger.info("Poll-синхронизация: нет данных за %s", yesterday)
+                else:
+                    logger.info("Poll-синхронизация: получено %d смен из %d точек", total, len(shifts))
+
+                    store_to_point_id = get_store_to_point_id_sync()
+                    parser = MoySkladParser()
+                    parsed = parser.parse_shifts_grouped(shifts, store_to_point_id)
+
+                    if parsed:
+                        async with async_session_factory() as session:
+                            writer = MoySkladDBWriter(session)
+                            saved = await writer.save_shifts(parsed)
+                        logger.info("Poll-синхронизация: сохранено %d записей за %s", saved, yesterday)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error("Poll-синхронизация: ошибка (%s)", e)
+
+            await asyncio.sleep(POLL_INTERVAL)
+
     async def start(self):
         logger.info("Starting VK Bot...")
         await init_db()
@@ -505,6 +597,12 @@ class VKBotClient:
         try:
             await self._init_longpoll()
             self._running = True
+
+            # Однократная синхронизация пропущенных данных (catch-up)
+            await self._run_catchup_once()
+
+            # Запуск фоновой poll-синхронизации (каждые 2 минуты)
+            self._sync_poll_task = asyncio.create_task(self._run_sync_poll_loop())
             logger.info("Bot started. Listening for events...")
             while self._running:
                 try:
@@ -637,6 +735,13 @@ class VKBotClient:
         if hasattr(self, '_scheduler') and self._scheduler and self._scheduler.running:
             self._scheduler.shutdown(wait=False)
             logger.info("Планировщик МойСклад остановлен")
+        if hasattr(self, '_sync_poll_task') and self._sync_poll_task:
+            self._sync_poll_task.cancel()
+            try:
+                await self._sync_poll_task
+            except asyncio.CancelledError:
+                pass
+            logger.info("Poll-синхронизация МойСклад остановлена")
 
 
 async def main():

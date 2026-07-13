@@ -8,7 +8,7 @@ from .city import City
 from .point import Point
 from .supervisor_assignment import SupervisorAssignment
 from .user_assignment import UserAssignment
-from .shift import SalesShift, ShiftDocument
+from .shift import SalesShift, ShiftAction, ShiftDocument
 
 __all__ = [
     "User",
@@ -17,5 +17,6 @@ __all__ = [
     "SupervisorAssignment",
     "UserAssignment",
     "SalesShift",
+    "ShiftAction",
     "ShiftDocument",
 ]

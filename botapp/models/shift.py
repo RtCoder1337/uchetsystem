@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, List, Optional
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -81,6 +83,10 @@ class SalesShift(Base):
         Numeric(12, 2), nullable=True, default=Decimal("0.00"),
         comment="Безналичная выручка (из МойСклад)"
     )
+    moysklad_shift_id: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, index=True,
+        comment="Внешний ID смены из МойСклад"
+    )
     note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Отношения
@@ -92,6 +98,44 @@ class SalesShift(Base):
 
     def __repr__(self) -> str:
         return f"<SalesShift id={self.id} point={self.point_id} status={self.status}>"
+
+
+class ShiftAction(Base):
+    """
+    Журнал действий со сменами.
+    Фиксирует операции открытия/закрытия с привязкой к пользователю и точке.
+    Дата берётся автоматически (текущее серверное время).
+    """
+    __tablename__ = "shift_actions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    shift_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("sales_shifts.id"), nullable=False, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=False, index=True,
+        comment="Кто выполнил действие"
+    )
+    point_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("points.id"), nullable=False, index=True,
+        comment="На какой точке"
+    )
+    action: Mapped[str] = mapped_column(
+        String(20), nullable=False,
+        comment="open | close"
+    )
+    action_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+        comment="Время действия (текущее серверное)"
+    )
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Отношения
+    shift: Mapped["SalesShift"] = relationship()
+    user: Mapped["User"] = relationship()
+
+    def __repr__(self) -> str:
+        return f"<ShiftAction id={self.id} shift={self.shift_id} action={self.action}>"
 
 
 class ShiftDocument(Base):

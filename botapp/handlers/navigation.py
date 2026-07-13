@@ -34,6 +34,8 @@ from ..services.shift_service import (
     get_shifts_for_supervisor_by_point,
     get_users_for_supervisor,
     get_user_shifts_for_supervisor,
+    get_point_total_profit,
+    get_user_total_profit,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,7 +54,7 @@ ROLE_COMMANDS: Dict[str, set] = {
         "admin_list_points", "admin_cities", "admin_set_role",
         "admin_assign_city", "admin_assign_points", "admin_view_assignments",
         "admin_remove_assignment", "admin_remove_city_assignments",
-        "report_points", "report_users", "report_shifts", "report_collect",
+        "report_points", "report_users", "report_shifts",
         "point_detail", "user_detail",
         "admin_add_user_choose_role",
         "admin_assign_city_choose_supervisor", "admin_assign_city_confirm",
@@ -78,7 +80,7 @@ ROLE_COMMANDS: Dict[str, set] = {
 
 # Общие команды для всех ролей
 COMMON_COMMANDS: set = {
-    "main_menu", "back", "paginate", "confirm", "cancel", "apply_shift",
+    "main_menu", "back", "paginate", "confirm", "cancel", "apply_shift", "main",
 }
 
 
@@ -464,7 +466,6 @@ def build_admin_reports_menu() -> VKKeyboard:
     kb.add_callback_button("📍 По точкам", {"cmd": "report_points"}, color="primary")
     kb.add_callback_button("👥 По пользователям", {"cmd": "report_users"}, color="primary")
     kb.add_callback_button("📅 По сменам", {"cmd": "report_shifts"}, color="primary")
-    kb.add_callback_button("🔄 Обновить из МойСклад", {"cmd": "report_collect"}, color="secondary")
     kb.add_back_button({"cmd": "menu", "menu": "main"})
     return kb
 
@@ -571,6 +572,8 @@ async def handle_report_shifts(event: Event) -> Tuple[str, Optional[dict]]:
         f"┌ Всего смен: {stats['total']}\n"
         f"├ Открыто: 🟢 {stats['open']}\n"
         f"├ Закрыто: 🔴 {stats['closed']}\n"
+        f"├ Наличные: 💰 {stats['total_cash']:.2f} ₽\n"
+        f"├ Безналичные: 💰 {stats['total_no_cash']:.2f} ₽\n"
         f"└ Всего продаж: 💰 {stats['total_sales']:.2f} ₽\n\n"
     )
 
@@ -607,7 +610,7 @@ async def handle_point_detail(event: Event, point_id: int) -> Tuple[str, Optiona
     city_name = city.name if city else "—"
 
     shifts = await get_shifts_for_point(point_id, limit=3)
-    total_sales = sum(s.total_sales or 0 for s in shifts)
+    total_sales = await get_point_total_profit(point_id)
 
     text = (
         f"📍 **{point.name}**\n\n"
@@ -615,7 +618,7 @@ async def handle_point_detail(event: Event, point_id: int) -> Tuple[str, Optiona
         f"├ Код: {point.code}\n"
         f"├ Адрес: {point.address or '—'}\n"
         f"├ Активна: {'✅' if point.is_active else '❌'}\n"
-        f"└ Продажи (посл. 3): 💰 {total_sales:.2f} ₽\n\n"
+        f"└ Продажи (всего): 💰 {total_sales:.2f} ₽\n\n"
     )
 
     kb = VKKeyboard()
@@ -657,7 +660,7 @@ async def handle_user_detail(event: Event, user_id: int) -> Tuple[str, Optional[
 
     point = await get_user_point(user.id)
     shifts = await get_shifts_for_user(user.id, limit=3)
-    total_income = sum(s.total_sales or 0 for s in shifts)
+    total_income = await get_user_total_profit(user.id)
 
     point_name = point.name if point else "—"
     role_name = role_labels.get(user.role, user.role)
@@ -668,7 +671,7 @@ async def handle_user_detail(event: Event, user_id: int) -> Tuple[str, Optional[
         f"├ VK ID: {user.vk_id}\n"
         f"├ Роль: {role_name}\n"
         f"├ Точка: {point_name}\n"
-        f"└ Доход (посл. 3 смены): 💰 {total_income:.2f} ₽\n\n"
+        f"└ Доход (всего): 💰 {total_income:.2f} ₽\n\n"
     )
 
     kb = VKKeyboard()
@@ -694,35 +697,6 @@ async def handle_user_detail(event: Event, user_id: int) -> Tuple[str, Optional[
     kb.add_main_menu_button()
 
     return text, kb.get_keyboard()
-
-
-async def handle_report_collect(event: Event) -> Tuple[str, Optional[dict]]:
-    """Ручной запуск сбора данных из МойСклад."""
-    from myskladapi.scheduler import daily_moysklad_collect
-
-    kb = VKKeyboard()
-    kb.add_back_button({"cmd": "menu", "menu": "admin_reports"})
-    kb.add_main_menu_button()
-
-    try:
-        saved = await daily_moysklad_collect()
-        if saved > 0:
-            return (
-                f"✅ Сбор данных из МойСклад завершён.\n"
-                f"Сохранено {saved} новых записей.",
-                kb.get_keyboard()
-            )
-        else:
-            return (
-                "ℹ️ Новых данных нет (все уже собраны).",
-                kb.get_keyboard()
-            )
-    except Exception as e:
-        logger.error(f"Ошибка ручного сбора: {e}")
-        return (
-            f"❌ Ошибка сбора данных: {e}",
-            kb.get_keyboard()
-        )
 
 
 async def handle_supervisor_cities(event: Event) -> Tuple[str, Optional[dict]]:
@@ -2020,8 +1994,6 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
         return await handle_report_users(event)
     elif cmd == "report_shifts":
         return await handle_report_shifts(event)
-    elif cmd == "report_collect":
-        return await handle_report_collect(event)
     elif cmd == "point_detail":
         point_id = event.payload.get("point_id")
         if point_id:
@@ -2128,9 +2100,7 @@ async def route_callback(event: Event) -> Optional[Tuple[str, Optional[dict]]]:
 
     # 7. Назад
     elif cmd == "back":
-        session = session_manager.get_session(event.user_id)
-        session.pop_menu()
-        # Возвращаемся в предыдущее меню
+        # Возвращаемся в предыдущее меню (pop_menu() делает handle_back)
         return await handle_back(event)
 
     logger.warning("Unknown callback command: %s", cmd)

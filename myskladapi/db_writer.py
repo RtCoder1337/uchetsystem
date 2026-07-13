@@ -18,6 +18,32 @@ from myskladapi.parser import ParsedShift
 logger = logging.getLogger(__name__)
 
 
+def get_last_moysklad_date_sync() -> Optional[date]:
+    """
+    Возвращает максимальную дату записи МойСклад в БД (по started_at, где user_id IS NULL).
+    Используется для определения последней даты при синхронизации с сервером.
+    """
+    from sqlalchemy import create_engine, func
+    from sqlalchemy.orm import Session
+    from botapp.config import config as bot_config
+
+    engine = create_engine(bot_config.DATABASE_URL_SYNC)
+    try:
+        with Session(engine) as session:
+            result = session.execute(
+                select(func.max(SalesShift.started_at)).where(
+                    SalesShift.user_id.is_(None)
+                )
+            ).scalar()
+            if result:
+                return result.date() if isinstance(result, datetime) else result
+    except Exception as e:
+        logger.warning("Не удалось получить последнюю дату из БД: %s", e)
+    finally:
+        engine.dispose()
+    return None
+
+
 def get_store_to_point_id_sync() -> Dict[str, int]:
     """
     Синхронное получение маппинга названий точек -> point_id.
@@ -65,16 +91,15 @@ class MoySkladDBWriter:
 
     async def shift_exists(self, point_id: int, date_str: str) -> bool:
         """
-        Проверяет, существует ли уже запись смены для точки за указанную дату.
-        Используется для избежания дубликатов.
+        Проверяет, существует ли уже запись МойСклад (user_id IS NULL)
+        для указанной точки за указанную дату (YYYY-MM-DD).
+        Использует started_at для диапазона дня (closed_at может быть NULL).
         """
         try:
             shift_date = datetime.strptime(date_str[:10], "%Y-%m-%d")
         except (ValueError, IndexError):
             return False
 
-        # Используем диапазон: записи, у которых started_at в пределах дня
-        from sqlalchemy import func
         day_start = shift_date
         day_end = shift_date.replace(hour=23, minute=59, second=59)
 
@@ -90,9 +115,48 @@ class MoySkladDBWriter:
         )
         return result.first() is not None
 
+    async def shift_exists_by_moysklad_id(self, moysklad_shift_id: str) -> bool:
+        """
+        Проверяет, существует ли уже запись с указанным moysklad_shift_id.
+        Используется для избежания дубликатов по внешнему ID МойСклад.
+        """
+        if not moysklad_shift_id:
+            return False
+
+        result = await self.session.execute(
+            select(SalesShift.id).where(
+                SalesShift.moysklad_shift_id == moysklad_shift_id
+            )
+        )
+        return result.first() is not None
+
+    async def shift_exists_by_close_time(
+        self, point_id: int, close_time: Optional[datetime]
+    ) -> bool:
+        """
+        Проверяет, существует ли уже запись МойСклад для этой точки
+        с таким же close_time (дубликат по времени закрытия).
+        """
+        if close_time is None:
+            return False
+
+        result = await self.session.execute(
+            select(SalesShift.id).where(
+                and_(
+                    SalesShift.point_id == point_id,
+                    SalesShift.user_id.is_(None),
+                    SalesShift.closed_at == close_time,
+                )
+            )
+        )
+        return result.first() is not None
+
     async def save_shift(self, parsed: ParsedShift) -> Optional[int]:
         """
         Сохраняет одну смену в БД.
+        Проверка дубликатов:
+          1) по moysklad_shift_id (точный внешний ID)
+          2) по point_id + close_time (для старых записей без moysklad_shift_id)
 
         Args:
             parsed: Распарсенные данные смены
@@ -101,10 +165,17 @@ class MoySkladDBWriter:
             ID созданной записи или None при ошибке
         """
         try:
-            # Проверяем дубликат
-            if await self.shift_exists(parsed.point_id, parsed.date):
+            # Проверка 1: дубликат по внешнему ID МойСклад
+            if await self.shift_exists_by_moysklad_id(parsed.shift_id):
                 logger.debug(
-                    f"Смена для точки {parsed.store_name} за {parsed.date} уже существует"
+                    f"Смена {parsed.shift_id} для точки '{parsed.store_name}' уже существует (по moysklad_shift_id)"
+                )
+                return None
+
+            # Проверка 2: дубликат по close_time (для записей где moysklad_shift_id = NULL)
+            if await self.shift_exists_by_close_time(parsed.point_id, parsed.close_time):
+                logger.debug(
+                    f"Смена для точки '{parsed.store_name}' с close_time={parsed.close_time} уже существует"
                 )
                 return None
 
@@ -114,10 +185,11 @@ class MoySkladDBWriter:
                 status="closed",
                 started_at=parsed.open_time or datetime.now(),
                 closed_at=parsed.close_time,
-                total_sales=parsed.total_sales,
+                total_sales=parsed.proceeds_cash + parsed.proceeds_no_cash,
                 total_returns=Decimal("0.00"),
                 proceeds_cash=parsed.proceeds_cash,
                 proceeds_no_cash=parsed.proceeds_no_cash,
+                moysklad_shift_id=parsed.shift_id,
                 start_balance=Decimal("0.00"),
             )
 
@@ -139,7 +211,9 @@ class MoySkladDBWriter:
 
     async def save_shifts(self, parsed_list: List[ParsedShift]) -> int:
         """
-        Сохраняет несколько смен в одной транзакции.
+        Сохраняет несколько смен. Каждая смена — отдельная транзакция
+        (commit при успехе, rollback при ошибке), чтобы одна неудачная
+        смена не абортила весь батч.
 
         Args:
             parsed_list: Список распарсенных смен
@@ -148,19 +222,21 @@ class MoySkladDBWriter:
             Количество сохранённых записей
         """
         saved_count = 0
-        try:
-            for parsed in parsed_list:
+        for parsed in parsed_list:
+            try:
                 shift_id = await self.save_shift(parsed)
                 if shift_id is not None:
+                    await self.session.commit()
                     saved_count += 1
+                else:
+                    # save_shift вернула None (дубликат или ошибка) — откатываем
+                    await self.session.rollback()
+            except Exception:
+                await self.session.rollback()
+                logger.debug("Смена %s для %s пропущена (tx rollback)",
+                             parsed.shift_id, parsed.store_name, exc_info=True)
 
-            await self.session.commit()
-            logger.info(f"Сохранено {saved_count} смен из {len(parsed_list)}")
-
-        except Exception as e:
-            await self.session.rollback()
-            logger.error(f"Ошибка массового сохранения смен: {e}", exc_info=True)
-
+        logger.info(f"Сохранено {saved_count} смен из {len(parsed_list)}")
         return saved_count
 
     async def clear_shifts_for_date(self, date_str: str) -> int:
